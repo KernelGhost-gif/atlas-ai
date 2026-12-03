@@ -1,0 +1,93 @@
+name: Train Atlas
+
+on:
+  workflow_dispatch:
+    inputs:
+      examples:
+        description: Number of UltraChat conversations to stream (0 means all)
+        required: true
+        default: "3000"
+        type: string
+      steps:
+        description: Number of optimizer updates
+        required: true
+        default: "3000"
+        type: string
+      width:
+        description: Transformer embedding width
+        required: true
+        default: "128"
+        type: choice
+        options: ["64", "128", "192", "256"]
+      layers:
+        description: Number of Transformer blocks
+        required: true
+        default: "4"
+        type: choice
+        options: ["2", "4", "6", "8"]
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    name: Train from random initialization
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install CPU training dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e . --no-deps
+          pip install "datasets>=3.0"
+
+      - name: Stream conversation data
+        run: |
+          python -m atlas_ai.prepare_data \
+            --dataset HuggingFaceH4/ultrachat_200k \
+            --output data/ultrachat.jsonl \
+            --limit "${{ inputs.examples }}"
+
+      - name: Train Atlas
+        env:
+          OMP_NUM_THREADS: "2"
+          MKL_NUM_THREADS: "2"
+        run: |
+          python -m atlas_ai.train \
+            --data data/ultrachat.jsonl \
+            --output artifacts/atlas \
+            --steps "${{ inputs.steps }}" \
+            --vocab-size 512 \
+            --block-size 128 \
+            --n-embd "${{ inputs.width }}" \
+            --n-layer "${{ inputs.layers }}" \
+            --n-head 4 \
+            --batch-size 8 \
+            --cpu-threads 2 \
+            --device cpu
+
+      - name: Verify generated response
+        run: |
+          python -m atlas_ai.chat \
+            --checkpoint artifacts/atlas \
+            --device cpu \
+            --prompt "Hello. Introduce yourself." \
+            --max-new-tokens 48
+
+      - name: Upload trained checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-checkpoint
+          path: artifacts/atlas/
+          if-no-files-found: error
+          retention-days: 30

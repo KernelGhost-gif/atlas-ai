@@ -1,0 +1,145 @@
+"""Load a trained checkpoint and have a conversation with Atlas."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Sequence
+
+import torch
+
+from atlas_ai.data import DEFAULT_SYSTEM_PROMPT
+from atlas_ai.model import AtlasModel, ModelConfig
+from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID, SPECIAL_TOKENS
+from atlas_ai.train import select_device
+
+
+def load_checkpoint(
+    path: str | Path,
+    device_name: str = "auto",
+) -> tuple[AtlasModel, BPETokenizer, torch.device, int]:
+    directory = Path(path)
+    checkpoint_path = directory / "atlas.pt"
+    tokenizer_path = directory / "tokenizer.json"
+    if not checkpoint_path.is_file() or not tokenizer_path.is_file():
+        raise FileNotFoundError(
+            f"{directory} must contain atlas.pt and tokenizer.json. Train Atlas first."
+        )
+
+    device = select_device(device_name)
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    if checkpoint.get("format_version") != 1:
+        raise ValueError("Unsupported Atlas checkpoint format.")
+    config = ModelConfig(**checkpoint["model_config"])
+    tokenizer = BPETokenizer.from_dict(
+        json.loads(tokenizer_path.read_text(encoding="utf-8"))
+    )
+    if tokenizer.vocab_size != config.vocab_size:
+        raise ValueError("Checkpoint and tokenizer vocabulary sizes do not match.")
+    model = AtlasModel(config).to(device)
+    model.load_state_dict(checkpoint["model_state"])
+    model.eval()
+    return model, tokenizer, device, int(checkpoint.get("step", 0))
+
+
+def make_prompt(history: list[dict[str, str]]) -> str:
+    parts = [SPECIAL_TOKENS[1], DEFAULT_SYSTEM_PROMPT, "\n"]
+    for message in history:
+        role = message.get("role")
+        marker = SPECIAL_TOKENS[2] if role == "user" else SPECIAL_TOKENS[3]
+        parts.extend((marker, message.get("content", "").strip(), "\n"))
+    parts.append(SPECIAL_TOKENS[3])
+    return "".join(parts)
+
+
+def reply(
+    model: AtlasModel,
+    tokenizer: BPETokenizer,
+    device: torch.device,
+    history: list[dict[str, str]],
+    max_new_tokens: int = 120,
+    temperature: float = 0.8,
+    top_k: int = 40,
+) -> str:
+    working_history = list(history)
+    prompt_ids = tokenizer.encode(make_prompt(working_history))
+    while len(prompt_ids) > model.config.block_size and len(working_history) > 1:
+        working_history = working_history[2:]
+        prompt_ids = tokenizer.encode(make_prompt(working_history))
+    prompt_ids = prompt_ids[-model.config.block_size :]
+    input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    stop_ids = [
+        tokenizer.eot_id,
+        SPECIAL_TO_ID["<|user|>"],
+        SPECIAL_TO_ID["<|system|>"],
+    ]
+    output = model.generate(
+        input_tensor,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        top_k=top_k,
+        stop_token_ids=stop_ids,
+    )
+    return tokenizer.decode(output[0].tolist()).strip()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Chat with a trained Atlas checkpoint.")
+    parser.add_argument("--checkpoint", default="checkpoints/atlas")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
+    parser.add_argument("--max-new-tokens", type=int, default=120)
+    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument("--prompt", help="send one prompt and exit instead of opening chat")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    model, tokenizer, device, step = load_checkpoint(args.checkpoint, args.device)
+    print(f"Atlas loaded on {device} (training step {step}).")
+    history: list[dict[str, str]] = []
+
+    if args.prompt:
+        history.append({"role": "user", "content": args.prompt})
+        print(reply(model, tokenizer, device, history, args.max_new_tokens, args.temperature, args.top_k))
+        return
+
+    print("Atlas is ready. Type /reset to clear the conversation or /exit to quit.\n")
+    while True:
+        try:
+            text = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nGoodbye.")
+            break
+        if not text:
+            continue
+        if text.lower() in {"/exit", "/quit"}:
+            print("Goodbye.")
+            break
+        if text.lower() == "/reset":
+            history.clear()
+            print("Conversation cleared.\n")
+            continue
+
+        history.append({"role": "user", "content": text})
+        try:
+            answer = reply(
+                model,
+                tokenizer,
+                device,
+                history,
+                args.max_new_tokens,
+                args.temperature,
+                args.top_k,
+            )
+        except Exception:
+            history.pop()
+            raise
+        history.append({"role": "assistant", "content": answer})
+        print(f"Atlas: {answer}\n")
+
+
+if __name__ == "__main__":
+    main()
