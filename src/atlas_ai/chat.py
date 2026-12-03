@@ -11,7 +11,7 @@ import torch
 
 from atlas_ai.data import DEFAULT_SYSTEM_PROMPT
 from atlas_ai.model import AtlasModel, ModelConfig
-from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID, SPECIAL_TOKENS
+from atlas_ai.tokenizer import SPECIAL_TO_ID, SPECIAL_TOKENS, BPETokenizer
 from atlas_ai.train import select_device
 
 

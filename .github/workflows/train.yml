@@ -56,7 +56,7 @@ jobs:
           python -m atlas_ai.prepare_data \
             --dataset HuggingFaceH4/ultrachat_200k \
             --output data/ultrachat.jsonl \
-            --limit "${{ inputs.examples }}"
+            --limit "$ATLAS_EXAMPLES"
 
       - name: Train Atlas
         env:
@@ -66,11 +66,11 @@ jobs:
           python -m atlas_ai.train \
             --data data/ultrachat.jsonl \
             --output artifacts/atlas \
-            --steps "${{ inputs.steps }}" \
+            --steps "$ATLAS_STEPS" \
             --vocab-size 512 \
             --block-size 128 \
-            --n-embd "${{ inputs.width }}" \
-            --n-layer "${{ inputs.layers }}" \
+            --n-embd "$ATLAS_WIDTH" \
+            --n-layer "$ATLAS_LAYERS" \
             --n-head 4 \
             --batch-size 8 \
             --cpu-threads 2 \

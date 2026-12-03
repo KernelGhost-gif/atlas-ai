@@ -139,7 +139,7 @@ class BPETokenizer:
         return {"version": 1, "merges": [list(pair) for pair in self.merges]}
 
     @classmethod
-    def from_dict(cls, payload: dict[str, object]) -> "BPETokenizer":
+    def from_dict(cls, payload: dict[str, object]) -> BPETokenizer:
         if payload.get("version") != 1:
             raise ValueError("Unsupported tokenizer format version.")
         raw_merges = payload.get("merges", [])

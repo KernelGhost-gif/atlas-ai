@@ -135,15 +135,18 @@ The repository has two workflows:
 - Performs a short CPU training run from randomly initialized weights.
 - Saves and reloads a checkpoint, then verifies generation.
 
-**Train Atlas — manual, longer training**
+**Automatic bootstrap training — after CI passes on main**
+
+A successful CI run automatically starts the training workflow. It streams up to 3,000 UltraChat conversations, trains the randomly initialized default-size model for 3,000 optimizer updates, generates a test response, and uploads an `atlas-checkpoint` artifact. This happens without a manual trigger.
+
+**Train Atlas — manual, longer experiments**
 
 1. Open **Actions → Train Atlas**.
 2. Select **Run workflow** on `main`.
-3. Set the number of examples and optimizer steps.
-4. Start the run.
-5. Download the `atlas-checkpoint` artifact from the completed run.
+3. Choose the dataset size, optimizer steps, model width and depth.
+4. Start the run and download the `atlas-checkpoint` artifact when it completes.
 
-The training job uses a GitHub-hosted CPU runner. It can take a long time; model size, data subset and step count affect the result. It requires no secret API key. For substantially faster training, adapt the workflow to a properly configured self-hosted GPU runner.
+Both paths use a GitHub-hosted CPU runner. Training can take a long time; model size, data subset and step count affect the result. No secret API key is required. For substantially faster training, adapt the workflow to a properly configured self-hosted GPU runner.
 
 A checkpoint artifact contains:
 
