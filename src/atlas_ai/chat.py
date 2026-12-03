@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 from collections.abc import Sequence
+from pathlib import Path
 
 import torch
 
@@ -103,7 +103,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.prompt:
         history.append({"role": "user", "content": args.prompt})
-        print(reply(model, tokenizer, device, history, args.max_new_tokens, args.temperature, args.top_k))
+        answer = reply(
+            model, tokenizer, device, history,
+            args.max_new_tokens, args.temperature, args.top_k,
+        )
+        print(answer)
         return
 
     print("Atlas is ready. Type /reset to clear the conversation or /exit to quit.\n")

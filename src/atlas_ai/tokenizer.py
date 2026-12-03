@@ -42,7 +42,7 @@ class BPETokenizer:
         vocab_size: int = 512,
         min_frequency: int = 2,
         max_chars: int = 200_000,
-    ) -> "BPETokenizer":
+    ) -> BPETokenizer:
         """Learn frequent adjacent-byte merges from a bounded sample of the corpus."""
         vocab: Counter[tuple[int, ...]] = Counter()
         remaining = max(0, max_chars)

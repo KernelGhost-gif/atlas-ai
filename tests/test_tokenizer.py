@@ -1,6 +1,6 @@
 import json
 
-from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID
+from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
 
 def test_byte_bpe_round_trip_unicode_and_punctuation() -> None:
@@ -20,7 +20,11 @@ def test_special_tokens_are_atomic() -> None:
 
 
 def test_tokenizer_serialization_preserves_encoding() -> None:
-    tokenizer = BPETokenizer().fit(["hello hello atlas", "hello there"], vocab_size=300, min_frequency=1)
+    tokenizer = BPETokenizer().fit(
+        ["hello hello atlas", "hello there"],
+        vocab_size=300,
+        min_frequency=1,
+    )
     restored = BPETokenizer.from_dict(json.loads(json.dumps(tokenizer.to_dict())))
 
     assert restored.encode("hello atlas") == tokenizer.encode("hello atlas")

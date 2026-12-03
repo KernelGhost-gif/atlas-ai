@@ -6,10 +6,30 @@ from atlas_ai.train import build_parser, train
 
 def test_tiny_training_run_saves_loadable_checkpoint(tmp_path) -> None:
     examples = [
-        {"messages": [{"role": "user", "content": "Hello Atlas"}, {"role": "assistant", "content": "Hello. I am Atlas."}]},
-        {"messages": [{"role": "user", "content": "What is two plus two?"}, {"role": "assistant", "content": "Two plus two is four."}]},
-        {"messages": [{"role": "user", "content": "Tell me about the moon."}, {"role": "assistant", "content": "The Moon orbits Earth."}]},
-        {"messages": [{"role": "user", "content": "Why do plants need light?"}, {"role": "assistant", "content": "Plants use light for photosynthesis."}]},
+        {
+            "messages": [
+                {"role": "user", "content": "Hello Atlas"},
+                {"role": "assistant", "content": "Hello. I am Atlas."},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "What is two plus two?"},
+                {"role": "assistant", "content": "Two plus two is four."},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Tell me about the moon."},
+                {"role": "assistant", "content": "The Moon orbits Earth."},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Why do plants need light?"},
+                {"role": "assistant", "content": "Plants use light for photosynthesis."},
+            ]
+        },
     ]
     data_path = tmp_path / "tiny.jsonl"
     data_path.write_text(

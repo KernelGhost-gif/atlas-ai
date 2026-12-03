@@ -6,8 +6,8 @@ import argparse
 import json
 import math
 import random
-from pathlib import Path
 from collections.abc import Sequence
+from pathlib import Path
 
 import torch
 
