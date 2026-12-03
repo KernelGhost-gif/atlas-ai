@@ -34,6 +34,10 @@ jobs:
     name: Train from random initialization
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      HF_HUB_DISABLE_XET: "1"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -48,19 +52,53 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e . --no-deps
-          pip install "datasets>=3.0"
+          pip install "datasets==3.6.0" "huggingface_hub<1.0"
 
       - name: Stream conversation data
+        env:
+          ATLAS_EXAMPLE_LIMIT: ${{ inputs.examples }}
         run: |
+          set +e
           python -m atlas_ai.prepare_data \
             --dataset HuggingFaceH4/ultrachat_200k \
             --output data/ultrachat.jsonl \
-            --limit "${{ inputs.examples }}"
+            --limit "$ATLAS_EXAMPLE_LIMIT"
+          prep_status=$?
+          set -e
+          if [ "$prep_status" -ne 0 ]; then
+            if [ "$ATLAS_EXAMPLE_LIMIT" = "0" ]; then
+              echo "Full-corpus streaming failed; refusing to train on an unknown partial corpus."
+              exit "$prep_status"
+            fi
+            echo "::warning::The dataset stream exited with $prep_status; validating the saved subset."
+          fi
+          python - "$ATLAS_EXAMPLE_LIMIT" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          expected = int(sys.argv[1])
+          path = Path("data/ultrachat.jsonl")
+          if not path.is_file():
+              raise SystemExit("Dataset preparation did not create the output file.")
+          count = 0
+          with path.open(encoding="utf-8") as handle:
+              for line_number, line in enumerate(handle, 1):
+                  try:
+                      row = json.loads(line)
+                  except json.JSONDecodeError as error:
+                      raise SystemExit(f"Invalid JSON on line {line_number}: {error}") from error
+                  if not isinstance(row.get("messages"), list) or len(row["messages"]) < 2:
+                      raise SystemExit(f"Invalid conversation on line {line_number}.")
+                  count += 1
+          if expected and count != expected:
+              raise SystemExit(f"Expected {expected} conversations, found {count}.")
+          if count == 0:
+              raise SystemExit("No conversations were prepared.")
+          print(f"Validated {count:,} complete conversations.")
+          PY
 
       - name: Train Atlas
-        env:
-          OMP_NUM_THREADS: "2"
-          MKL_NUM_THREADS: "2"
         run: |
           python -m atlas_ai.train \
             --data data/ultrachat.jsonl \
@@ -89,4 +127,4 @@ jobs:
           name: atlas-checkpoint
           path: artifacts/atlas/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
