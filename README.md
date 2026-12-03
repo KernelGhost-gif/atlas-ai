@@ -95,7 +95,7 @@ To prepare it locally:
 
 ```bash
 pip install "datasets==3.6.0" "huggingface_hub<1.0"
-python -m atlas_ai.prepare_data --output data/ultrachat.jsonl --limit 3000
+python -m atlas_ai.prepare_data --output data/ultrachat.jsonl --limit 10000
 ```
 
 You can also provide your own lawful, appropriately licensed data. Atlas does not bundle conversation data or silently download it during inference.
@@ -103,7 +103,7 @@ You can also provide your own lawful, appropriately licensed data. Atlas does no
 ### 3. Train Atlas from random initialization
 
 ```bash
-python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas --steps 3000 --vocab-size 512 --block-size 128 --n-embd 192 --n-layer 6 --n-head 4 --batch-size 8
+python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas --steps 25000 --vocab-size 512 --block-size 128 --n-embd 128 --n-layer 3 --n-head 4 --batch-size 8
 ```
 
 The log reports training and validation loss. A decreasing loss is evidence that the model is learning to predict the training distribution; it is not, by itself, proof of good conversation quality.
@@ -134,7 +134,7 @@ The repository has two workflows:
 - Runs tokenizer, attention, generation and training tests.
 - Performs a short CPU training test from random initialization.
 - Saves and reloads a checkpoint, then verifies generation.
-- After tests pass on `main`, automatically streams 3,000 UltraChat conversations and trains the default model for 3,000 updates.
+- After tests pass on `main`, automatically streams 10,000 UltraChat conversations and trains the compact model for 25,000 updates.
 - Uploads the resulting `atlas-checkpoint` artifact for 90 days.
 - Publishes `atlas.pt` and `tokenizer.json` to the persistent GitHub Release tagged `atlas-bootstrap`.
 
@@ -169,11 +169,11 @@ The defaults are intentionally modest so the project is understandable and can b
 |---|---:|---|
 | `--vocab-size` | 512 | Target tokenizer vocabulary |
 | `--block-size` | 128 | Maximum context tokens |
-| `--n-embd` | 192 | Transformer hidden width |
-| `--n-layer` | 6 | Transformer block count |
+| `--n-embd` | 128 | Transformer hidden width |
+| `--n-layer` | 3 | Transformer block count |
 | `--n-head` | 4 | Attention head count |
 | `--batch-size` | 16 | Training examples per step |
-| `--steps` | 2000 | Optimizer updates |
+| `--steps` | 25000 | Optimizer updates |
 | `--learning-rate` | 3e-4 | Peak learning rate |
 | `--device` | auto | `cpu`, `cuda`, `mps` or automatic selection |
 

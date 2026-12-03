@@ -6,25 +6,25 @@ on:
       examples:
         description: Number of UltraChat conversations to stream (0 means all)
         required: true
-        default: "3000"
+        default: "10000"
         type: string
       steps:
         description: Number of optimizer updates
         required: true
-        default: "3000"
+        default: "25000"
         type: string
       width:
         description: Transformer embedding width
         required: true
-        default: "192"
+        default: "128"
         type: choice
-        options: ["64", "128", "192", "256"]
+        options: ["64", "96", "128", "192", "256"]
       layers:
         description: Number of Transformer blocks
         required: true
-        default: "6"
+        default: "3"
         type: choice
-        options: ["2", "4", "6", "8"]
+        options: ["2", "3", "4", "6", "8"]
 
 permissions:
   contents: read
@@ -110,6 +110,7 @@ jobs:
             --n-layer "${{ inputs.layers }}" \
             --n-head 4 \
             --batch-size 8 \
+            --log-every 500 \
             --cpu-threads 2 \
             --device cpu
 

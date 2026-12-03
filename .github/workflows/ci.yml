@@ -74,7 +74,7 @@ jobs:
       - name: Stream conversation data
         run: |
           set +e
-          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit 3000
+          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit 10000
           prep_status=$?
           set -e
           if [ "$prep_status" -ne 0 ]; then
@@ -97,8 +97,8 @@ jobs:
                   if not isinstance(row.get("messages"), list) or len(row["messages"]) < 2:
                       raise SystemExit(f"Invalid conversation on line {line_number}.")
                   count += 1
-          if count != 3000:
-              raise SystemExit(f"Expected 3000 conversations, found {count}.")
+          if count != 10000:
+              raise SystemExit(f"Expected 10000 conversations, found {count}.")
           print(f"Validated {count:,} complete conversations.")
           PY
 
@@ -107,13 +107,14 @@ jobs:
           python -m atlas_ai.train \
             --data data/ultrachat.jsonl \
             --output artifacts/atlas \
-            --steps 3000 \
+            --steps 25000 \
             --vocab-size 512 \
             --block-size 128 \
-            --n-embd 192 \
-            --n-layer 6 \
+            --n-embd 128 \
+            --n-layer 3 \
             --n-head 4 \
             --batch-size 8 \
+            --log-every 500 \
             --cpu-threads 2 \
             --device cpu
 
