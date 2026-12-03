@@ -16,13 +16,13 @@ on:
       width:
         description: Transformer embedding width
         required: true
-        default: "128"
+        default: "192"
         type: choice
         options: ["64", "128", "192", "256"]
       layers:
         description: Number of Transformer blocks
         required: true
-        default: "4"
+        default: "6"
         type: choice
         options: ["2", "4", "6", "8"]
 
@@ -42,7 +42,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
       - name: Install CPU training dependencies
         run: |
@@ -56,7 +55,7 @@ jobs:
           python -m atlas_ai.prepare_data \
             --dataset HuggingFaceH4/ultrachat_200k \
             --output data/ultrachat.jsonl \
-            --limit "$ATLAS_EXAMPLES"
+            --limit "${{ inputs.examples }}"
 
       - name: Train Atlas
         env:
@@ -66,11 +65,11 @@ jobs:
           python -m atlas_ai.train \
             --data data/ultrachat.jsonl \
             --output artifacts/atlas \
-            --steps "$ATLAS_STEPS" \
+            --steps "${{ inputs.steps }}" \
             --vocab-size 512 \
             --block-size 128 \
-            --n-embd "$ATLAS_WIDTH" \
-            --n-layer "$ATLAS_LAYERS" \
+            --n-embd "${{ inputs.width }}" \
+            --n-layer "${{ inputs.layers }}" \
             --n-head 4 \
             --batch-size 8 \
             --cpu-threads 2 \
