@@ -12,8 +12,8 @@ from torch.nn import functional as F
 @dataclass
 class ModelConfig:
     vocab_size: int
-    block_size: int = 128
-    n_embd: int = 128
+    block_size: int = 192
+    n_embd: int = 160
     n_layer: int = 4
     n_head: int = 4
     dropout: float = 0.1
@@ -143,15 +143,45 @@ class AtlasModel(nn.Module):
         max_new_tokens: int = 160,
         temperature: float = 0.8,
         top_k: int = 40,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.1,
         stop_token_ids: list[int] | None = None,
+        suppress_token_ids: list[int] | None = None,
     ) -> torch.Tensor:
+        if not 0.0 <= top_p <= 1.0:
+            raise ValueError("top_p must be between 0 and 1")
+        if repetition_penalty < 1.0:
+            raise ValueError("repetition_penalty must be at least 1")
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens cannot be negative")
+
         self.eval()
         generated = token_ids
         stop_ids = set(stop_token_ids or [])
+        suppress_ids = [
+            token for token in (suppress_token_ids or [])
+            if 0 <= token < self.config.vocab_size
+        ]
+
         for _ in range(max_new_tokens):
             context = generated[:, -self.config.block_size :]
             logits, _ = self(context)
             next_logits = logits[:, -1, :]
+
+            if suppress_ids:
+                next_logits[:, suppress_ids] = float("-inf")
+
+            if repetition_penalty > 1.0:
+                for batch_index in range(generated.size(0)):
+                    recent = torch.unique(generated[batch_index, -64:])
+                    selected = next_logits[batch_index, recent]
+                    adjusted = torch.where(
+                        selected > 0,
+                        selected / repetition_penalty,
+                        selected * repetition_penalty,
+                    )
+                    next_logits[batch_index, recent] = adjusted
+
             if temperature <= 0:
                 next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
             else:
@@ -163,9 +193,23 @@ class AtlasModel(nn.Module):
                         next_logits < threshold,
                         float("-inf"),
                     )
+                if 0.0 < top_p < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(
+                        next_logits, descending=True, dim=-1
+                    )
+                    sorted_probs = F.softmax(sorted_logits, dim=-1)
+                    cumulative_probs = sorted_probs.cumsum(dim=-1)
+                    remove = cumulative_probs - sorted_probs >= top_p
+                    remove[:, 0] = False
+                    sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                    next_logits = torch.full_like(next_logits, float("-inf")).scatter(
+                        -1, sorted_indices, sorted_logits
+                    )
                 probabilities = F.softmax(next_logits, dim=-1)
                 next_token = torch.multinomial(probabilities, num_samples=1)
+
             generated = torch.cat((generated, next_token), dim=1)
-            if int(next_token.item()) in stop_ids:
+            if stop_ids and any(int(value) in stop_ids for value in next_token.flatten()):
                 break
+
         return generated[:, token_ids.shape[1] :]

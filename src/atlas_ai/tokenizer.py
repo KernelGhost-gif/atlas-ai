@@ -21,7 +21,6 @@ class BPETokenizer:
             "(" + "|".join(re.escape(token) for token in SPECIAL_TOKENS) + ")"
         )
         self._merge_ranks = {pair: rank for rank, pair in enumerate(self.merges)}
-        # Reserved-token slots keep byte-table positions aligned with token IDs.
         self._token_bytes: list[bytes] = (
             [bytes([index]) for index in range(256)] + [b""] * len(SPECIAL_TOKENS)
         )
@@ -36,23 +35,55 @@ class BPETokenizer:
     def eot_id(self) -> int:
         return SPECIAL_TO_ID["<|eot|>"]
 
-    def fit(
-        self,
-        texts: Iterable[str],
-        vocab_size: int = 512,
-        min_frequency: int = 2,
-        max_chars: int = 200_000,
-    ) -> BPETokenizer:
-        """Learn frequent adjacent-byte merges from a bounded sample of the corpus."""
-        vocab: Counter[tuple[int, ...]] = Counter()
-        remaining = max(0, max_chars)
+    @staticmethod
+    def _corpus_sample(texts: list[str], max_chars: int) -> list[str]:
+        total_chars = sum(len(text) for text in texts)
+        if max_chars <= 0 or total_chars <= max_chars:
+            return texts
 
+        sampled: list[str] = []
+        remaining = max_chars
         for text in texts:
             if remaining <= 0:
                 break
-            sample = text[:remaining]
-            remaining -= len(sample)
-            for part in self._special_pattern.split(sample):
+            allocation = min(
+                len(text),
+                max(1, max_chars * len(text) // total_chars),
+                remaining,
+            )
+            if allocation >= len(text):
+                piece = text
+            else:
+                chunk_count = min(3, max(1, allocation // 128))
+                chunk_size = max(1, allocation // chunk_count)
+                if chunk_count == 1:
+                    start = (len(text) - allocation) // 2
+                    piece = text[start : start + allocation]
+                else:
+                    starts = [
+                        round(index * (len(text) - chunk_size) / (chunk_count - 1))
+                        for index in range(chunk_count)
+                    ]
+                    piece = "\n".join(
+                        text[start : start + chunk_size] for start in starts
+                    )[:allocation]
+            sampled.append(piece)
+            remaining -= len(piece)
+        return sampled
+
+    def fit(
+        self,
+        texts: Iterable[str],
+        vocab_size: int = 1024,
+        min_frequency: int = 2,
+        max_chars: int = 1_000_000,
+    ) -> BPETokenizer:
+        """Learn BPE merges from a distributed sample of the complete corpus."""
+        corpus = self._corpus_sample(list(texts), max_chars)
+        vocab: Counter[tuple[int, ...]] = Counter()
+
+        for text in corpus:
+            for part in self._special_pattern.split(text):
                 if not part or part in SPECIAL_TO_ID:
                     continue
                 for piece in _PRETOKENIZER.findall(part):

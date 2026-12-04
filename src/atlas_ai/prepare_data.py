@@ -51,7 +51,7 @@ def prepare(output: str, limit: int, dataset_id: str = DATASET_ID) -> int:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Prepare conversation data for Atlas.")
     parser.add_argument("--output", default="data/ultrachat.jsonl")
-    parser.add_argument("--limit", type=int, default=3000)
+    parser.add_argument("--limit", type=int, default=10000)
     parser.add_argument("--dataset", default=DATASET_ID)
     args = parser.parse_args(argv)
     prepare(args.output, args.limit, args.dataset)

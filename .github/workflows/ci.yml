@@ -107,14 +107,17 @@ jobs:
           python -m atlas_ai.train \
             --data data/ultrachat.jsonl \
             --output artifacts/atlas \
-            --steps 25000 \
-            --vocab-size 512 \
-            --block-size 128 \
-            --n-embd 128 \
-            --n-layer 3 \
+            --steps 50000 \
+            --vocab-size 1024 \
+            --block-size 192 \
+            --n-embd 160 \
+            --n-layer 4 \
             --n-head 4 \
             --batch-size 8 \
-            --log-every 500 \
+            --tokenizer-max-chars 1000000 \
+            --eval-every 1000 \
+            --eval-steps 10 \
+            --save-every 2000 \
             --cpu-threads 2 \
             --device cpu
 
@@ -134,12 +137,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cp artifacts/atlas/best/atlas.pt artifacts/atlas-best.pt
           if gh release view atlas-bootstrap >/dev/null 2>&1; then
-            gh release upload atlas-bootstrap artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json --clobber
+            gh release upload atlas-bootstrap artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json artifacts/atlas-best.pt --clobber
           else
             gh release create atlas-bootstrap \
-              artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json \
+              artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json artifacts/atlas-best.pt \
               --target "$GITHUB_SHA" \
               --title "Atlas bootstrap checkpoint" \
-              --notes "First Atlas model trained from random initialization. Download both atlas.pt and tokenizer.json, then run: python -m atlas_ai.chat --checkpoint ./atlas"
+              --notes "Atlas trained from random initialization. Download atlas.pt (latest), atlas-best.pt (best validation checkpoint), and tokenizer.json. To run latest: python -m atlas_ai.chat --checkpoint ./atlas"
           fi

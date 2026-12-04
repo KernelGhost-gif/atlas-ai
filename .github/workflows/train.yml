@@ -11,20 +11,20 @@ on:
       steps:
         description: Number of optimizer updates
         required: true
-        default: "25000"
+        default: "50000"
         type: string
       width:
         description: Transformer embedding width
         required: true
-        default: "128"
+        default: "160"
         type: choice
-        options: ["64", "96", "128", "192", "256"]
+        options: ["96", "128", "160", "192", "256"]
       layers:
         description: Number of Transformer blocks
         required: true
-        default: "3"
+        default: "4"
         type: choice
-        options: ["2", "3", "4", "6", "8"]
+        options: ["2", "3", "4", "6"]
 
 permissions:
   contents: read
@@ -104,13 +104,16 @@ jobs:
             --data data/ultrachat.jsonl \
             --output artifacts/atlas \
             --steps "${{ inputs.steps }}" \
-            --vocab-size 512 \
-            --block-size 128 \
+            --vocab-size 1024 \
+            --block-size 192 \
             --n-embd "${{ inputs.width }}" \
             --n-layer "${{ inputs.layers }}" \
             --n-head 4 \
             --batch-size 8 \
-            --log-every 500 \
+            --tokenizer-max-chars 1000000 \
+            --eval-every 1000 \
+            --eval-steps 10 \
+            --save-every 2000 \
             --cpu-threads 2 \
             --device cpu
 

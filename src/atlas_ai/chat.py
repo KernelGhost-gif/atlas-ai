@@ -28,13 +28,21 @@ def load_checkpoint(
         )
 
     device = select_device(device_name)
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(
+        checkpoint_path,
+        map_location=device,
+        weights_only=False,
+    )
     if checkpoint.get("format_version") != 1:
         raise ValueError("Unsupported Atlas checkpoint format.")
     config = ModelConfig(**checkpoint["model_config"])
-    tokenizer = BPETokenizer.from_dict(
-        json.loads(tokenizer_path.read_text(encoding="utf-8"))
-    )
+    tokenizer_payload = checkpoint.get("tokenizer")
+    if isinstance(tokenizer_payload, dict):
+        tokenizer = BPETokenizer.from_dict(tokenizer_payload)
+    else:
+        tokenizer = BPETokenizer.from_dict(
+            json.loads(tokenizer_path.read_text(encoding="utf-8"))
+        )
     if tokenizer.vocab_size != config.vocab_size:
         raise ValueError("Checkpoint and tokenizer vocabulary sizes do not match.")
     model = AtlasModel(config).to(device)
@@ -61,6 +69,8 @@ def reply(
     max_new_tokens: int = 120,
     temperature: float = 0.8,
     top_k: int = 40,
+    top_p: float = 0.9,
+    repetition_penalty: float = 1.1,
 ) -> str:
     working_history = list(history)
     prompt_ids = tokenizer.encode(make_prompt(working_history))
@@ -79,7 +89,13 @@ def reply(
         max_new_tokens=max_new_tokens,
         temperature=temperature,
         top_k=top_k,
+        top_p=top_p,
+        repetition_penalty=repetition_penalty,
         stop_token_ids=stop_ids,
+        suppress_token_ids=[
+            SPECIAL_TO_ID["<|pad|>"],
+            SPECIAL_TO_ID["<|assistant|>"],
+        ],
     )
     return tokenizer.decode(output[0].tolist()).strip()
 
@@ -91,6 +107,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-new-tokens", type=int, default=120)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument("--top-p", type=float, default=0.9)
+    parser.add_argument("--repetition-penalty", type=float, default=1.1)
     parser.add_argument("--prompt", help="send one prompt and exit instead of opening chat")
     return parser
 
@@ -104,8 +122,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.prompt:
         history.append({"role": "user", "content": args.prompt})
         answer = reply(
-            model, tokenizer, device, history,
-            args.max_new_tokens, args.temperature, args.top_k,
+            model,
+            tokenizer,
+            device,
+            history,
+            args.max_new_tokens,
+            args.temperature,
+            args.top_k,
+            args.top_p,
+            args.repetition_penalty,
         )
         print(answer)
         return
@@ -137,6 +162,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.max_new_tokens,
                 args.temperature,
                 args.top_k,
+                args.top_p,
+                args.repetition_penalty,
             )
         except Exception:
             history.pop()

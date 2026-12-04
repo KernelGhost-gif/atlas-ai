@@ -103,10 +103,10 @@ You can also provide your own lawful, appropriately licensed data. Atlas does no
 ### 3. Train Atlas from random initialization
 
 ```bash
-python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas --steps 25000 --vocab-size 512 --block-size 128 --n-embd 128 --n-layer 3 --n-head 4 --batch-size 8
+python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas --steps 50000 --vocab-size 1024 --block-size 192 --n-embd 160 --n-layer 4 --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000
 ```
 
-The log reports training and validation loss. A decreasing loss is evidence that the model is learning to predict the training distribution; it is not, by itself, proof of good conversation quality.
+The tokenizer is learned from a distributed sample across the training conversations, rather than only the first part of the file. Conversations are split into training and validation sets before tokenization, preventing the tail-only validation split from biasing the score. Training writes resumable checkpoints and a `training_metrics.jsonl` history. A decreasing validation loss shows that next-token prediction is improving; it does not, by itself, prove coherent conversation.
 
 ### 4. Talk to Atlas
 
@@ -114,7 +114,7 @@ The log reports training and validation loss. A decreasing loss is evidence that
 python -m atlas_ai.chat --checkpoint checkpoints/atlas
 ```
 
-Type a message and press Enter. Use `/reset` to clear the context and `/exit` to leave.
+Type a message and press Enter. Use `/reset` to clear the context and `/exit` to leave. Sampling is controlled with `--temperature`, `--top-k`, `--top-p` and `--repetition-penalty`.
 
 You can also generate a single reply from a prompt:
 
@@ -134,7 +134,7 @@ The repository has two workflows:
 - Runs tokenizer, attention, generation and training tests.
 - Performs a short CPU training test from random initialization.
 - Saves and reloads a checkpoint, then verifies generation.
-- After tests pass on `main`, automatically streams 10,000 UltraChat conversations and trains the compact model for 25,000 updates.
+- After tests pass on `main`, automatically streams 10,000 UltraChat conversations and trains a 1K-token vocabulary, 160-wide, four-layer Transformer for 50,000 updates.
 - Uploads the resulting `atlas-checkpoint` artifact for 90 days.
 - Publishes `atlas.pt` and `tokenizer.json` to the persistent GitHub Release tagged `atlas-bootstrap`.
 
@@ -151,15 +151,28 @@ A checkpoint artifact contains:
 
 ```text
 atlas/
-├── atlas.pt          # learned parameters, config and training step
-└── tokenizer.json    # tokenizer merge rules
+├── atlas.pt                 # latest learned parameters, optimizer and resume state
+├── atlas-best.pt             # best validation-loss weights (release asset)
+├── tokenizer.json           # tokenizer merge rules
+├── training_metrics.jsonl   # train/validation loss history
+└── best/                    # best validation-loss checkpoint
 ```
 
-The persistent checkpoint is also available under [Releases → atlas-bootstrap](https://github.com/KernelGhost-gif/atlas-ai/releases/tag/atlas-bootstrap). Download both `atlas.pt` and `tokenizer.json` into the same folder. Alternatively, download and extract the `atlas-checkpoint` Actions artifact, then run:
+The persistent checkpoint is also available under [Releases → atlas-bootstrap](https://github.com/KernelGhost-gif/atlas-ai/releases/tag/atlas-bootstrap). Download `atlas.pt` (latest), `atlas-best.pt` (lowest validation loss) and `tokenizer.json` into the same folder. To run the best checkpoint, place `atlas-best.pt` in its own folder and rename it to `atlas.pt` alongside `tokenizer.json`. Alternatively, download and extract the `atlas-checkpoint` Actions artifact, then run:
 
 ```bash
 python -m atlas_ai.chat --checkpoint ./atlas
 ```
+
+### Resume a training run
+
+A checkpoint includes model weights, tokenizer, optimizer state, random-number-generator state and a fingerprint of the exact input corpus. Resume only against the same data file contents and model shape. `--steps` is the final target step count, not the number of additional steps:
+
+```bash
+python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas --resume-from checkpoints/atlas --steps 100000
+```
+
+Periodic saves are written atomically, so an interrupted run can continue from its latest completed save. The `best/` subdirectory contains the checkpoint with the lowest measured validation loss.
 
 ## Model and training controls
 
@@ -167,13 +180,13 @@ The defaults are intentionally modest so the project is understandable and can b
 
 | Option | Default | Meaning |
 |---|---:|---|
-| `--vocab-size` | 512 | Target tokenizer vocabulary |
-| `--block-size` | 128 | Maximum context tokens |
-| `--n-embd` | 128 | Transformer hidden width |
-| `--n-layer` | 3 | Transformer block count |
+| `--vocab-size` | 1024 | Target tokenizer vocabulary |
+| `--block-size` | 192 | Maximum context tokens |
+| `--n-embd` | 160 | Transformer hidden width |
+| `--n-layer` | 4 | Transformer block count |
 | `--n-head` | 4 | Attention head count |
-| `--batch-size` | 16 | Training examples per step |
-| `--steps` | 25000 | Optimizer updates |
+| `--batch-size` | 8 | Training examples per step |
+| `--steps` | 50000 | Optimizer updates |
 | `--learning-rate` | 3e-4 | Peak learning rate |
 | `--device` | auto | `cpu`, `cuda`, `mps` or automatic selection |
 
@@ -217,7 +230,9 @@ atlas-ai/
 - [x] Training loop, validation loss and checkpoints
 - [x] GitHub Actions CI and manual training workflow
 - [ ] Larger curated and independently evaluated training corpus
-- [ ] Checkpoint resume and experiment tracking
+- [x] Atomic checkpoints, optimizer/RNG state and exact-data resume
+- [x] Conversation-level validation split and training metrics
+- [ ] Experiment tracking across multiple datasets
 - [ ] Streaming token output and browser chat UI
 - [ ] Evaluation suite for coherence, recall and instruction following
 - [ ] Optional self-hosted GPU training

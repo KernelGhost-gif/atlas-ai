@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -32,27 +35,90 @@ def select_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
+def split_texts(
+    texts: list[str],
+    validation_fraction: float,
+    seed: int,
+) -> tuple[list[str], list[str]]:
+    if not 0.0 <= validation_fraction < 0.5:
+        raise ValueError("validation_fraction must be in [0, 0.5)")
+    if len(texts) < 2:
+        raise ValueError("At least two conversations are required for a held-out validation set.")
+    if not 0.0 < validation_fraction < 0.5:
+        raise ValueError("validation_fraction must be greater than 0 and less than 0.5.")
+    indices = list(range(len(texts)))
+    random.Random(seed).shuffle(indices)
+    validation_count = max(1, round(len(texts) * validation_fraction))
+    validation_count = min(validation_count, len(texts) - 1)
+    validation_ids = set(indices[:validation_count])
+    train_texts = [text for index, text in enumerate(texts) if index not in validation_ids]
+    validation_texts = [text for index, text in enumerate(texts) if index in validation_ids]
+    return train_texts, validation_texts
+
+
+def encode_texts(texts: list[str], tokenizer: BPETokenizer) -> torch.Tensor:
+    token_ids: list[int] = []
+    for text in texts:
+        token_ids.extend(tokenizer.encode(text))
+    return torch.tensor(token_ids, dtype=torch.long)
+
+
+def fingerprint_texts(texts: list[str]) -> str:
+    digest = hashlib.sha256()
+    for text in texts:
+        encoded = text.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "little"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
 def save_checkpoint(
     output: Path,
     model: AtlasModel,
     tokenizer: BPETokenizer,
     step: int,
-    optimizer: torch.optim.Optimizer | None = None,
+    optimizer: torch.optim.Optimizer,
+    dataset_fingerprint: str,
+    best_val_loss: float,
+    args: argparse.Namespace,
 ) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, Any] = {
         "format_version": 1,
         "model_config": model.config.__dict__,
         "model_state": model.state_dict(),
+        "tokenizer": tokenizer.to_dict(),
         "step": step,
+        "optimizer_state": optimizer.state_dict(),
+        "dataset_fingerprint": dataset_fingerprint,
+        "best_val_loss": best_val_loss,
+        "training_args": vars(args),
+        "python_rng_state": random.getstate(),
+        "torch_rng_state": torch.get_rng_state(),
     }
-    if optimizer is not None:
-        payload["optimizer_state"] = optimizer.state_dict()
-    torch.save(payload, output / "atlas.pt")
-    (output / "tokenizer.json").write_text(
+    if torch.cuda.is_available():
+        payload["cuda_rng_state"] = torch.cuda.get_rng_state_all()
+
+    checkpoint_tmp = output / "atlas.pt.tmp"
+    tokenizer_tmp = output / "tokenizer.json.tmp"
+    torch.save(payload, checkpoint_tmp)
+    tokenizer_tmp.write_text(
         json.dumps(tokenizer.to_dict(), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    tokenizer_tmp.replace(output / "tokenizer.json")
+    checkpoint_tmp.replace(output / "atlas.pt")
+
+
+def _restore_rng_state(checkpoint: dict[str, Any]) -> None:
+    if "python_rng_state" in checkpoint:
+        random.setstate(checkpoint["python_rng_state"])
+    if "torch_rng_state" in checkpoint:
+        torch.set_rng_state(checkpoint["torch_rng_state"].cpu())
+    if torch.cuda.is_available() and "cuda_rng_state" in checkpoint:
+        torch.cuda.set_rng_state_all(
+            [state.cpu() for state in checkpoint["cuda_rng_state"]]
+        )
 
 
 def train(args: argparse.Namespace) -> Path:
@@ -65,32 +131,56 @@ def train(args: argparse.Namespace) -> Path:
         torch.set_num_threads(max(1, args.cpu_threads))
 
     texts = load_training_texts(args.data, limit=args.max_examples or None)
-    print(f"Loaded {len(texts):,} training examples.")
-    tokenizer = BPETokenizer().fit(
-        texts,
-        vocab_size=args.vocab_size,
-        min_frequency=args.min_frequency,
-        max_chars=args.tokenizer_max_chars,
+    dataset_fingerprint = fingerprint_texts(texts)
+    train_texts, val_texts = split_texts(texts, args.val_fraction, args.seed)
+    print(
+        f"Loaded {len(texts):,} conversations "
+        f"({len(train_texts):,} train / {len(val_texts):,} validation)."
     )
-    print(f"Learned tokenizer vocabulary: {tokenizer.vocab_size:,} tokens.")
 
-    token_stream: list[int] = []
-    for text in texts:
-        token_stream.extend(tokenizer.encode(text))
-    if args.max_tokens:
-        token_stream = token_stream[: args.max_tokens]
-    if len(token_stream) < 2 * (args.block_size + 1):
-        raise ValueError(
-            "The encoded corpus is too small for this block size. Add data "
-            "or reduce --block-size."
+    resume_payload: dict[str, Any] | None = None
+    if args.resume_from:
+        resume_dir = Path(args.resume_from)
+        checkpoint_path = resume_dir / "atlas.pt"
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {checkpoint_path}")
+        resume_payload = torch.load(
+            checkpoint_path,
+            map_location=device,
+            weights_only=False,
         )
+        if resume_payload.get("format_version") != 1:
+            raise ValueError("Unsupported resume checkpoint format.")
+        if resume_payload.get("dataset_fingerprint") != dataset_fingerprint:
+            raise ValueError(
+                "The resume checkpoint was trained on different data. "
+                "Use the exact same input corpus or start a new run."
+            )
+        tokenizer_payload = resume_payload.get("tokenizer")
+        if not isinstance(tokenizer_payload, dict):
+            raise ValueError("This checkpoint predates resumable Atlas training.")
+        tokenizer = BPETokenizer.from_dict(tokenizer_payload)
+    else:
+        tokenizer = BPETokenizer().fit(
+            train_texts,
+            vocab_size=args.vocab_size,
+            min_frequency=args.min_frequency,
+            max_chars=args.tokenizer_max_chars,
+        )
+    print(f"Tokenizer vocabulary: {tokenizer.vocab_size:,} tokens.")
 
-    data = torch.tensor(token_stream, dtype=torch.long)
-    split = min(
-        max(args.block_size + 1, int(len(data) * 0.98)),
-        len(data) - args.block_size - 1,
-    )
-    train_data, val_data = data[:split], data[split:]
+    train_data = encode_texts(train_texts, tokenizer)
+    val_data = encode_texts(val_texts, tokenizer)
+    if args.max_tokens:
+        train_data = train_data[: args.max_tokens]
+        val_data = val_data[: max(args.block_size + 2, args.max_tokens // 50)]
+    if len(train_data) <= args.block_size + 1:
+        raise ValueError("The training corpus is too small for this block size.")
+    if len(val_data) <= args.block_size + 1:
+        raise ValueError(
+            "The validation corpus is too small. Add examples or reduce block size."
+        )
+    print(f"Encoded tokens: {len(train_data):,} train / {len(val_data):,} validation.")
 
     config = ModelConfig(
         vocab_size=tokenizer.vocab_size,
@@ -107,10 +197,33 @@ def train(args: argparse.Namespace) -> Path:
         weight_decay=args.weight_decay,
         betas=(0.9, 0.95),
     )
+    start_step = 0
+    best_val_loss = float("inf")
+
+    if resume_payload is not None:
+        saved_config = ModelConfig(**resume_payload["model_config"])
+        if saved_config != config:
+            raise ValueError(
+                "Model settings do not match the resume checkpoint. "
+                "Keep vocabulary, block size, width, depth, heads and dropout unchanged."
+            )
+        model.load_state_dict(resume_payload["model_state"])
+        if "optimizer_state" not in resume_payload:
+            raise ValueError("Resume checkpoint does not contain optimizer state.")
+        optimizer.load_state_dict(resume_payload["optimizer_state"])
+        start_step = int(resume_payload.get("step", 0))
+        best_val_loss = float(resume_payload.get("best_val_loss", float("inf")))
+        _restore_rng_state(resume_payload)
+        if start_step >= args.steps:
+            raise ValueError(
+                f"Checkpoint is already at step {start_step}; target is {args.steps}."
+            )
+        print(f"Resuming from step {start_step:,}.")
+
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(
-        f"Initialized {parameter_count:,} parameters from random weights on {device}. "
-        "No pretrained checkpoint is loaded."
+        f"Atlas parameters: {parameter_count:,} on {device}. "
+        f"Starting at step {start_step:,}; no pretrained weights are loaded."
     )
 
     def get_batch(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -129,9 +242,9 @@ def train(args: argparse.Namespace) -> Path:
 
     def estimate_loss() -> float:
         model.eval()
-        values = []
+        values: list[float] = []
         with torch.inference_mode():
-            for _ in range(4):
+            for _ in range(args.eval_steps):
                 xb, yb = get_batch(val_data)
                 _, loss = model(xb, yb)
                 assert loss is not None
@@ -139,14 +252,21 @@ def train(args: argparse.Namespace) -> Path:
         model.train()
         return sum(values) / len(values)
 
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    metrics_path = output / "training_metrics.jsonl"
+    recent_losses: deque[float] = deque(maxlen=100)
+    warmup_steps = max(1, min(args.steps // 20, 1000))
+
     model.train()
-    warmup_steps = max(1, args.steps // 20)
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         if step <= warmup_steps:
             learning_rate = args.learning_rate * step / warmup_steps
         else:
             progress = (step - warmup_steps) / max(1, args.steps - warmup_steps)
-            learning_rate = args.learning_rate * 0.5 * (1.0 + math.cos(math.pi * progress))
+            learning_rate = args.learning_rate * 0.5 * (
+                1.0 + math.cos(math.pi * min(progress, 1.0))
+            )
         for group in optimizer.param_groups:
             group["lr"] = learning_rate
 
@@ -157,17 +277,55 @@ def train(args: argparse.Namespace) -> Path:
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
+        recent_losses.append(float(loss.item()))
 
-        if step == 1 or step % args.log_every == 0 or step == args.steps:
+        should_evaluate = (
+            step == start_step + 1
+            or step % args.eval_every == 0
+            or step == args.steps
+        )
+        if should_evaluate:
+            train_loss = sum(recent_losses) / len(recent_losses)
             validation_loss = estimate_loss()
+            record = {
+                "step": step,
+                "train_loss": train_loss,
+                "validation_loss": validation_loss,
+                "learning_rate": learning_rate,
+            }
+            with metrics_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
             print(
-                f"step {step:>6}/{args.steps} | train loss {loss.item():.4f} | "
-                f"val loss {validation_loss:.4f} | lr {learning_rate:.2e}"
+                f"step {step:>7}/{args.steps} | "
+                f"train {train_loss:.4f} | val {validation_loss:.4f} | "
+                f"lr {learning_rate:.2e}"
             )
+            if validation_loss < best_val_loss:
+                best_val_loss = validation_loss
+                save_checkpoint(
+                    output / "best",
+                    model,
+                    tokenizer,
+                    step,
+                    optimizer,
+                    dataset_fingerprint,
+                    best_val_loss,
+                    args,
+                )
 
-    output = Path(args.output)
-    save_checkpoint(output, model, tokenizer, args.steps, optimizer)
-    print(f"Saved Atlas checkpoint to {output.resolve()}")
+        if step % args.save_every == 0 or step == args.steps:
+            save_checkpoint(
+                output,
+                model,
+                tokenizer,
+                step,
+                optimizer,
+                dataset_fingerprint,
+                best_val_loss,
+                args,
+            )
+            print(f"Saved resumable checkpoint at step {step:,}.")
+
     return output
 
 
@@ -175,22 +333,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train Atlas from random initialization.")
     parser.add_argument("--data", required=True, help="JSONL, JSON conversations or text corpus.")
     parser.add_argument("--output", default="checkpoints/atlas")
-    parser.add_argument("--steps", type=int, default=25000)
+    parser.add_argument("--resume-from", default=None, help="resume from an Atlas checkpoint folder")
+    parser.add_argument("--steps", type=int, default=50_000)
     parser.add_argument("--max-examples", type=int, default=0)
     parser.add_argument("--max-tokens", type=int, default=0)
-    parser.add_argument("--tokenizer-max-chars", type=int, default=200_000)
-    parser.add_argument("--vocab-size", type=int, default=512)
+    parser.add_argument("--tokenizer-max-chars", type=int, default=1_000_000)
+    parser.add_argument("--vocab-size", type=int, default=1024)
     parser.add_argument("--min-frequency", type=int, default=2)
-    parser.add_argument("--block-size", type=int, default=128)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--n-embd", type=int, default=128)
-    parser.add_argument("--n-layer", type=int, default=3)
+    parser.add_argument("--block-size", type=int, default=192)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--n-embd", type=int, default=160)
+    parser.add_argument("--n-layer", type=int, default=4)
     parser.add_argument("--n-head", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--val-fraction", type=float, default=0.02)
+    parser.add_argument("--eval-every", type=int, default=1000)
+    parser.add_argument("--eval-steps", type=int, default=10)
+    parser.add_argument("--save-every", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--cpu-threads", type=int, default=4)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
@@ -201,6 +363,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     if args.steps < 1 or args.batch_size < 1:
         raise SystemExit("--steps and --batch-size must be positive.")
+    if args.eval_every < 1 or args.eval_steps < 1 or args.save_every < 1:
+        raise SystemExit("--eval-every, --eval-steps and --save-every must be positive.")
     train(args)
 
 
