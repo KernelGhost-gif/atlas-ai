@@ -333,7 +333,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train Atlas from random initialization.")
     parser.add_argument("--data", required=True, help="JSONL, JSON conversations or text corpus.")
     parser.add_argument("--output", default="checkpoints/atlas")
-    parser.add_argument("--resume-from", default=None, help="resume from an Atlas checkpoint folder")
+    parser.add_argument(
+        "--resume-from",
+        default=None,
+        help="resume from an Atlas checkpoint folder",
+    )
     parser.add_argument("--steps", type=int, default=50_000)
     parser.add_argument("--max-examples", type=int, default=0)
     parser.add_argument("--max-tokens", type=int, default=0)

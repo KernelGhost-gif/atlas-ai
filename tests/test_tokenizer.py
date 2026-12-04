@@ -1,6 +1,6 @@
 import json
 
-from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID
+from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
 
 def test_byte_bpe_round_trip_unicode_and_punctuation() -> None:
@@ -45,4 +45,4 @@ def test_bpe_sampling_includes_late_documents() -> None:
         max_chars=160,
     )
 
-    assert len(tokenizer.encode("zebra")) < len("zebra".encode("utf-8"))
+    assert len(tokenizer.encode("zebra")) < len(b"zebra")
