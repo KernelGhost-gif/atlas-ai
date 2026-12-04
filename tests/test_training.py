@@ -124,6 +124,7 @@ def test_resume_rejects_a_different_dataset(tmp_path) -> None:
     train(_tiny_args(data_path, checkpoint_dir, 2))
 
     with data_path.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
         handle.write(
             json.dumps(
                 {
