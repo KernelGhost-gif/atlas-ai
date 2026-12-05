@@ -121,9 +121,30 @@ jobs:
             --cpu-threads 2 \
             --device cpu
 
-      - name: Verify a generated response
+      - name: Evaluate generated responses
         run: |
-          python -m atlas_ai.chat --checkpoint artifacts/atlas --device cpu --prompt "Hello. Introduce yourself." --max-new-tokens 48
+          python - <<'PY'
+          from atlas_ai.chat import load_checkpoint, reply
+
+          model, tokenizer, device, step = load_checkpoint("artifacts/atlas", "cpu")
+          prompts = [
+              "Hello. Introduce yourself.",
+              "What is 2 + 2? Explain briefly.",
+              "Why do plants need sunlight?",
+              "Explain the difference between weather and climate.",
+          ]
+          print(f"Evaluating checkpoint at step {step:,}.")
+          for prompt in prompts:
+              answer = reply(
+                  model, tokenizer, device,
+                  [{"role": "user", "content": prompt}],
+                  max_new_tokens=64,
+                  temperature=0.7,
+              )
+              print(f"\\nUSER: {prompt}\\nATLAS: {answer}")
+              if not answer.strip():
+                  raise SystemExit(f"Empty response for prompt: {prompt}")
+          PY
 
       - name: Upload first trained checkpoint
         uses: actions/upload-artifact@v4

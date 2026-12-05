@@ -1,7 +1,11 @@
 import json
 
+import torch
+
 from atlas_ai.chat import load_checkpoint, reply
-from atlas_ai.train import build_parser, split_texts, train
+from atlas_ai.data import serialize_conversation
+from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID
+from atlas_ai.train import assistant_target_mask, build_parser, split_texts, train
 
 
 def _write_tiny_corpus(path) -> None:
@@ -61,6 +65,25 @@ def _tiny_args(data_path, checkpoint_dir, steps: int, extra: list[str] | None = 
     )
 
 
+def test_assistant_target_mask_excludes_prompts_and_role_markers() -> None:
+    text = serialize_conversation(
+        [
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": "Two plus two is four."},
+        ]
+    )
+    tokenizer = BPETokenizer()
+    token_ids = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+    mask = assistant_target_mask(token_ids)
+    values = token_ids.tolist()
+    assistant_index = values.index(SPECIAL_TO_ID["<|assistant|>"])
+    eot_index = values.index(SPECIAL_TO_ID["<|eot|>"])
+
+    assert not mask[: assistant_index + 1].any()
+    assert mask[assistant_index + 1 : eot_index].all()
+    assert not mask[eot_index]
+
+
 def test_split_texts_is_deterministic_and_disjoint() -> None:
     texts = [f"conversation {index}" for index in range(20)]
     train_a, val_a = split_texts(texts, 0.2, 42)
@@ -90,6 +113,12 @@ def test_tiny_training_run_saves_loadable_checkpoint(tmp_path) -> None:
     )
 
     assert step == 2
+    payload = __import__("torch").load(
+        checkpoint_dir / "atlas.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert payload["loss_mode"] == "assistant_only_v1"
     assert model.config.vocab_size == tokenizer.vocab_size
     assert isinstance(answer, str)
     assert (checkpoint_dir / "atlas.pt").is_file()

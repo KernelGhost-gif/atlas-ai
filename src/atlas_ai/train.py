@@ -16,7 +16,7 @@ import torch
 
 from atlas_ai.data import load_training_texts
 from atlas_ai.model import AtlasModel, ModelConfig
-from atlas_ai.tokenizer import BPETokenizer
+from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID
 
 
 def select_device(requested: str) -> torch.device:
@@ -56,11 +56,40 @@ def split_texts(
     return train_texts, validation_texts
 
 
-def encode_texts(texts: list[str], tokenizer: BPETokenizer) -> torch.Tensor:
+def assistant_target_mask(token_ids: torch.Tensor) -> torch.Tensor:
+    """Mark assistant body tokens; never score system/user prompts or role markers."""
+    if token_ids.ndim != 1:
+        raise ValueError("token_ids must be a one-dimensional tensor")
+
+    assistant_id = SPECIAL_TO_ID["<|assistant|>"]
+    reset_ids = {
+        SPECIAL_TO_ID["<|pad|>"],
+        SPECIAL_TO_ID["<|system|>"],
+        SPECIAL_TO_ID["<|user|>"],
+        SPECIAL_TO_ID["<|eot|>"],
+    }
+    mask = torch.zeros_like(token_ids, dtype=torch.bool)
+    in_assistant = False
+    for index, raw_token in enumerate(token_ids.tolist()):
+        token = int(raw_token)
+        if token == assistant_id:
+            in_assistant = True
+        elif token in reset_ids:
+            in_assistant = False
+        else:
+            mask[index] = in_assistant
+    return mask
+
+
+def encode_training_texts(
+    texts: list[str],
+    tokenizer: BPETokenizer,
+) -> tuple[torch.Tensor, torch.Tensor]:
     token_ids: list[int] = []
     for text in texts:
         token_ids.extend(tokenizer.encode(text))
-    return torch.tensor(token_ids, dtype=torch.long)
+    tokens = torch.tensor(token_ids, dtype=torch.long)
+    return tokens, assistant_target_mask(tokens)
 
 
 def fingerprint_texts(texts: list[str]) -> str:
@@ -85,6 +114,7 @@ def save_checkpoint(
     output.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "format_version": 1,
+        "loss_mode": "assistant_only_v1",
         "model_config": model.config.__dict__,
         "model_state": model.state_dict(),
         "tokenizer": tokenizer.to_dict(),
@@ -151,6 +181,11 @@ def train(args: argparse.Namespace) -> Path:
         )
         if resume_payload.get("format_version") != 1:
             raise ValueError("Unsupported resume checkpoint format.")
+        if resume_payload.get("loss_mode") != "assistant_only_v1":
+            raise ValueError(
+                "This checkpoint uses a different training objective. "
+                "Start a fresh assistant-only training run."
+            )
         if resume_payload.get("dataset_fingerprint") != dataset_fingerprint:
             raise ValueError(
                 "The resume checkpoint was trained on different data. "
@@ -169,18 +204,28 @@ def train(args: argparse.Namespace) -> Path:
         )
     print(f"Tokenizer vocabulary: {tokenizer.vocab_size:,} tokens.")
 
-    train_data = encode_texts(train_texts, tokenizer)
-    val_data = encode_texts(val_texts, tokenizer)
+    train_data, train_assistant_mask = encode_training_texts(train_texts, tokenizer)
+    val_data, val_assistant_mask = encode_training_texts(val_texts, tokenizer)
     if args.max_tokens:
         train_data = train_data[: args.max_tokens]
-        val_data = val_data[: max(args.block_size + 2, args.max_tokens // 50)]
+        train_assistant_mask = train_assistant_mask[: args.max_tokens]
+        validation_limit = max(args.block_size + 2, args.max_tokens // 50)
+        val_data = val_data[:validation_limit]
+        val_assistant_mask = val_assistant_mask[:validation_limit]
     if len(train_data) <= args.block_size + 1:
         raise ValueError("The training corpus is too small for this block size.")
     if len(val_data) <= args.block_size + 1:
         raise ValueError(
             "The validation corpus is too small. Add examples or reduce block size."
         )
-    print(f"Encoded tokens: {len(train_data):,} train / {len(val_data):,} validation.")
+    train_supervised = int(train_assistant_mask.sum().item())
+    val_supervised = int(val_assistant_mask.sum().item())
+    if train_supervised == 0 or val_supervised == 0:
+        raise ValueError("Both splits must contain assistant response tokens.")
+    print(
+        f"Encoded tokens: {len(train_data):,} train / {len(val_data):,} validation; "
+        f"assistant targets: {train_supervised:,} train / {val_supervised:,} validation."
+    )
 
     config = ModelConfig(
         vocab_size=tokenizer.vocab_size,
@@ -226,26 +271,39 @@ def train(args: argparse.Namespace) -> Path:
         f"Starting at step {start_step:,}; no pretrained weights are loaded."
     )
 
-    def get_batch(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def get_batch(
+        source: torch.Tensor,
+        assistant_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         max_start = len(source) - args.block_size - 1
-        starts = torch.randint(max_start + 1, (args.batch_size,))
-        x = torch.stack(
-            [source[int(start) : int(start) + args.block_size] for start in starts]
-        )
-        y = torch.stack(
-            [
-                source[int(start) + 1 : int(start) + args.block_size + 1]
-                for start in starts
-            ]
-        )
-        return x.to(device), y.to(device)
+        for _ in range(32):
+            starts = torch.randint(max_start + 1, (args.batch_size,))
+            x = torch.stack(
+                [source[int(start) : int(start) + args.block_size] for start in starts]
+            )
+            y = torch.stack(
+                [
+                    source[int(start) + 1 : int(start) + args.block_size + 1]
+                    for start in starts
+                ]
+            )
+            target_mask = torch.stack(
+                [
+                    assistant_mask[int(start) + 1 : int(start) + args.block_size + 1]
+                    for start in starts
+                ]
+            )
+            if target_mask.any():
+                y = y.masked_fill(~target_mask, -100)
+                return x.to(device), y.to(device)
+        raise RuntimeError("Could not sample a batch containing assistant response tokens.")
 
     def estimate_loss() -> float:
         model.eval()
         values: list[float] = []
         with torch.inference_mode():
             for _ in range(args.eval_steps):
-                xb, yb = get_batch(val_data)
+                xb, yb = get_batch(val_data, val_assistant_mask)
                 _, loss = model(xb, yb)
                 assert loss is not None
                 values.append(float(loss.item()))
@@ -270,7 +328,7 @@ def train(args: argparse.Namespace) -> Path:
         for group in optimizer.param_groups:
             group["lr"] = learning_rate
 
-        xb, yb = get_batch(train_data)
+        xb, yb = get_batch(train_data, train_assistant_mask)
         _, loss = model(xb, yb)
         assert loss is not None
         optimizer.zero_grad(set_to_none=True)
@@ -292,6 +350,9 @@ def train(args: argparse.Namespace) -> Path:
                 "train_loss": train_loss,
                 "validation_loss": validation_loss,
                 "learning_rate": learning_rate,
+                "loss_mode": "assistant_only_v1",
+                "train_assistant_token_fraction": train_supervised / len(train_data),
+                "validation_assistant_token_fraction": val_supervised / len(val_data),
             }
             with metrics_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record) + "\n")

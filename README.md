@@ -174,6 +174,12 @@ python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas 
 
 Periodic saves are written atomically, so an interrupted run can continue from its latest completed save. The `best/` subdirectory contains the checkpoint with the lowest measured validation loss.
 
+## Training objective
+
+Atlas uses assistant-only next-token loss. User messages and system instructions remain in the context, but only assistant response tokens contribute to the gradient. This is a better fit for instruction-following than treating the entire serialized transcript as equally valuable output. Validation loss is measured on held-out assistant response tokens.
+
+Every training workflow prints several real generations (greeting, arithmetic, plant science and a weather/climate distinction). These samples are recorded in the Actions log for inspection. A non-empty reply is only a runtime smoke check, not a claim of semantic quality.
+
 ## Model and training controls
 
 The defaults are intentionally modest so the project is understandable and can be tested on CPU.

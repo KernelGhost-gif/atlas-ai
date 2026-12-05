@@ -133,7 +133,11 @@ class AtlasModel(nn.Module):
         logits = self.language_head(x)
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                targets.reshape(-1),
+                ignore_index=-100,
+            )
         return logits, loss
 
     @torch.inference_mode()
