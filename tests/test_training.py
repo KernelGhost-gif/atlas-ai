@@ -4,7 +4,7 @@ import torch
 
 from atlas_ai.chat import load_checkpoint, reply
 from atlas_ai.data import serialize_conversation
-from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID
+from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 from atlas_ai.train import assistant_target_mask, build_parser, split_texts, train
 
 

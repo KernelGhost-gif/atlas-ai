@@ -16,7 +16,7 @@ import torch
 
 from atlas_ai.data import load_training_texts
 from atlas_ai.model import AtlasModel, ModelConfig
-from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TO_ID
+from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
 
 def select_device(requested: str) -> torch.device:
