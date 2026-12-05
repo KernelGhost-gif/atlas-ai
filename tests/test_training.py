@@ -81,7 +81,7 @@ def test_assistant_target_mask_excludes_prompts_and_role_markers() -> None:
 
     assert not mask[: assistant_index + 1].any()
     assert mask[assistant_index + 1 : eot_index].all()
-    assert not mask[eot_index]
+    assert mask[eot_index]
 
 
 def test_split_texts_is_deterministic_and_disjoint() -> None:
@@ -113,7 +113,7 @@ def test_tiny_training_run_saves_loadable_checkpoint(tmp_path) -> None:
     )
 
     assert step == 2
-    payload = __import__("torch").load(
+    payload = torch.load(
         checkpoint_dir / "atlas.pt",
         map_location="cpu",
         weights_only=False,

@@ -66,14 +66,17 @@ def assistant_target_mask(token_ids: torch.Tensor) -> torch.Tensor:
         SPECIAL_TO_ID["<|pad|>"],
         SPECIAL_TO_ID["<|system|>"],
         SPECIAL_TO_ID["<|user|>"],
-        SPECIAL_TO_ID["<|eot|>"],
     }
+    end_of_turn_id = SPECIAL_TO_ID["<|eot|>"]
     mask = torch.zeros_like(token_ids, dtype=torch.bool)
     in_assistant = False
     for index, raw_token in enumerate(token_ids.tolist()):
         token = int(raw_token)
         if token == assistant_id:
             in_assistant = True
+        elif token == end_of_turn_id:
+            mask[index] = in_assistant
+            in_assistant = False
         elif token in reset_ids:
             in_assistant = False
         else:
