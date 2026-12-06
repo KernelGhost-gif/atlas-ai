@@ -12,8 +12,6 @@ from atlas_ai.tables import TableCatalog
 from atlas_ai.tools import calculate_expression, calculate_question
 
 
-
-
 _MONEY_PATTERNS = (
     re.compile(r"(?:₹|INR\b|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)", re.I),
     re.compile(
