@@ -101,7 +101,7 @@ jobs:
 
       - name: Train Atlas with expanded capacity
         run: |
-          python -m atlas_ai.train --data data/ultrachat.jsonl --output artifacts/atlas --steps "\${{ inputs.steps || '50000' }}" --vocab-size 1024 --block-size 192 --n-embd "\${{ inputs.width || '192' }}" --n-layer "\${{ inputs.layers || '6' }}" --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000 --eval-every 1000 --eval-steps 10 --save-every 2000 --seed 1337 --cpu-threads 2 --device cpu
+          python -m atlas_ai.train --data data/ultrachat.jsonl --output artifacts/atlas --steps "${{ inputs.steps || '50000' }}" --vocab-size 1024 --block-size 192 --n-embd "${{ inputs.width || '192' }}" --n-layer "${{ inputs.layers || '6' }}" --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000 --eval-every 1000 --eval-steps 10 --save-every 2000 --seed 1337 --cpu-threads 2 --device cpu
 
       - name: Evaluate generated responses
         run: |
