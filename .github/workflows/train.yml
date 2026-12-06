@@ -16,22 +16,26 @@ on:
       width:
         description: Transformer embedding width
         required: true
-        default: "160"
+        default: "192"
         type: choice
         options: ["96", "128", "160", "192", "256"]
       layers:
         description: Number of Transformer blocks
         required: true
-        default: "4"
+        default: "6"
         type: choice
         options: ["2", "3", "4", "6"]
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/train.yml"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   train:
-    name: Train from random initialization
+    name: Train upgraded Atlas from random initialization
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -56,12 +60,12 @@ jobs:
 
       - name: Stream conversation data
         env:
-          ATLAS_EXAMPLE_LIMIT: ${{ inputs.examples }}
+          ATLAS_EXAMPLE_LIMIT: ${{ inputs.examples || '10000' }}
         run: |
           set +e
-          python -m atlas_ai.prepare_data \
-            --dataset HuggingFaceH4/ultrachat_200k \
-            --output data/ultrachat.jsonl \
+          python -m atlas_ai.prepare_data \\
+            --dataset HuggingFaceH4/ultrachat_200k \\
+            --output data/ultrachat.jsonl \\
             --limit "$ATLAS_EXAMPLE_LIMIT"
           prep_status=$?
           set -e
@@ -98,23 +102,24 @@ jobs:
           print(f"Validated {count:,} complete conversations.")
           PY
 
-      - name: Train Atlas
+      - name: Train Atlas with expanded capacity
         run: |
-          python -m atlas_ai.train \
-            --data data/ultrachat.jsonl \
-            --output artifacts/atlas \
-            --steps "${{ inputs.steps }}" \
-            --vocab-size 1024 \
-            --block-size 192 \
-            --n-embd "${{ inputs.width }}" \
-            --n-layer "${{ inputs.layers }}" \
-            --n-head 4 \
-            --batch-size 8 \
-            --tokenizer-max-chars 1000000 \
-            --eval-every 1000 \
-            --eval-steps 10 \
-            --save-every 2000 \
-            --cpu-threads 2 \
+          python -m atlas_ai.train \\
+            --data data/ultrachat.jsonl \\
+            --output artifacts/atlas \\
+            --steps "${{ inputs.steps || '50000' }}" \\
+            --vocab-size 1024 \\
+            --block-size 192 \\
+            --n-embd "${{ inputs.width || '192' }}" \\
+            --n-layer "${{ inputs.layers || '6' }}" \\
+            --n-head 4 \\
+            --batch-size 8 \\
+            --tokenizer-max-chars 1000000 \\
+            --eval-every 1000 \\
+            --eval-steps 10 \\
+            --save-every 2000 \\
+            --seed 1337 \\
+            --cpu-threads 2 \\
             --device cpu
 
       - name: Evaluate generated responses
@@ -144,6 +149,72 @@ jobs:
                   raise SystemExit(f"Empty response for prompt: {prompt}")
           PY
 
+      - name: Validate checkpoint and summarize training
+        env:
+          ATLAS_EXPECTED_STEPS: ${{ inputs.steps || '50000' }}
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          from pathlib import Path
+
+          import torch
+
+          root = Path("artifacts/atlas")
+          checkpoint = torch.load(root / "atlas.pt", map_location="cpu", weights_only=False)
+          best_checkpoint_path = root / "best" / "atlas.pt"
+          if not best_checkpoint_path.is_file():
+              raise SystemExit("Best-validation checkpoint is missing.")
+
+          expected_step = int(os.environ["ATLAS_EXPECTED_STEPS"])
+          if int(checkpoint["step"]) != expected_step:
+              raise SystemExit(
+                  f"Checkpoint stopped at step {checkpoint['step']}; expected {expected_step}."
+              )
+
+          records = [
+              json.loads(line)
+              for line in (root / "training_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+          if not records:
+              raise SystemExit("No training metrics were recorded.")
+
+          for record in records:
+              for key in ("train_loss", "validation_loss"):
+                  if not math.isfinite(float(record[key])):
+                      raise SystemExit(f"Non-finite {key} at step {record['step']}.")
+
+          best_metric = min(float(record["validation_loss"]) for record in records)
+          checkpoint_best = float(checkpoint["best_val_loss"])
+          if not math.isclose(best_metric, checkpoint_best, rel_tol=1e-5, abs_tol=1e-5):
+              raise SystemExit(
+                  f"Best validation loss mismatch: metrics={best_metric}, checkpoint={checkpoint_best}."
+              )
+
+          best_checkpoint = torch.load(
+              best_checkpoint_path,
+              map_location="cpu",
+              weights_only=False,
+          )
+          config = checkpoint["model_config"]
+          summary = [
+              "## Atlas training result",
+              "",
+              f"- Optimizer steps: **{checkpoint['step']:,}**",
+              f"- Best validation loss: **{best_metric:.4f}**",
+              f"- Final validation loss: **{float(records[-1]['validation_loss']):.4f}**",
+              f"- Best checkpoint step: **{best_checkpoint['step']:,}**",
+              f"- Embedding width / layers / heads: **{config['n_embd']} / {config['n_layer']} / {config['n_head']}**",
+              f"- Training metric evaluations: **{len(records)}**",
+              "",
+              "Validation losses are training metrics, not proof of coherent conversation. Review the generated samples in the preceding step.",
+          ]
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\\n".join(summary), encoding="utf-8")
+          print("\\n".join(summary))
+          PY
+
       - name: Upload trained checkpoint
         uses: actions/upload-artifact@v4
         with:
@@ -151,3 +222,24 @@ jobs:
           path: artifacts/atlas/
           if-no-files-found: error
           retention-days: 90
+
+      - name: Publish persistent checkpoint release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp artifacts/atlas/best/atlas.pt artifacts/atlas-best.pt
+          if gh release view atlas-bootstrap >/dev/null 2>&1; then
+            gh release upload atlas-bootstrap \\
+              artifacts/atlas/atlas.pt \\
+              artifacts/atlas/tokenizer.json \\
+              artifacts/atlas-best.pt \\
+              --clobber
+          else
+            gh release create atlas-bootstrap \\
+              artifacts/atlas/atlas.pt \\
+              artifacts/atlas/tokenizer.json \\
+              artifacts/atlas-best.pt \\
+              --target "$GITHUB_SHA" \\
+              --title "Atlas trained checkpoint" \\
+              --notes "Trained from random initialization. Download atlas.pt, atlas-best.pt, and tokenizer.json."
+          fi
