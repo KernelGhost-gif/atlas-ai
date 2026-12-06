@@ -49,6 +49,7 @@ class KnowledgeHit:
     end_line: int
     text: str
     score: float
+    coverage: float = 1.0
 
 
 class KnowledgeBase:
@@ -145,9 +146,16 @@ class KnowledgeBase:
             )
         return cls(chunks)
 
-    def search(self, query: str, top_k: int = 3) -> list[KnowledgeHit]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        min_coverage: float = 0.25,
+    ) -> list[KnowledgeHit]:
         if top_k < 1:
             raise ValueError("top_k must be positive.")
+        if not 0.0 <= min_coverage <= 1.0:
+            raise ValueError("min_coverage must be between 0 and 1.")
         query_terms = set(_terms(query))
         if not query_terms:
             return []
@@ -159,12 +167,12 @@ class KnowledgeBase:
         for index, counts in enumerate(self._postings):
             length = self._lengths[index]
             score = 0.0
-            matched = False
+            matched_terms = 0
             for term in query_terms:
                 frequency = counts.get(term, 0)
                 if frequency == 0:
                     continue
-                matched = True
+                matched_terms += 1
                 df = self._document_frequency[term]
                 inverse_frequency = math.log(
                     1.0 + (document_count - df + 0.5) / (df + 0.5)
@@ -175,17 +183,22 @@ class KnowledgeBase:
                 score += (
                     inverse_frequency * frequency * (k1 + 1.0) / denominator
                 )
-            if matched and score > 0:
-                chunk = self.chunks[index]
-                ranked.append(
-                    KnowledgeHit(
-                        chunk.source,
-                        chunk.start_line,
-                        chunk.end_line,
-                        chunk.text,
-                        score,
-                    )
+            coverage = matched_terms / len(query_terms)
+            if coverage < min_coverage or score <= 0:
+                continue
+            chunk = self.chunks[index]
+            if query.strip() and query.casefold() in chunk.text.casefold():
+                score *= 1.2
+            ranked.append(
+                KnowledgeHit(
+                    chunk.source,
+                    chunk.start_line,
+                    chunk.end_line,
+                    chunk.text,
+                    score,
+                    coverage,
                 )
+            )
         ranked.sort(key=lambda hit: hit.score, reverse=True)
         return ranked[:top_k]
 

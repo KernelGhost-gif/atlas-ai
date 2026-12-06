@@ -182,3 +182,21 @@ def test_irrelevant_knowledge_query_falls_back_to_neural_model(tmp_path: Path) -
     assert result.answer == "neural answer"
     assert result.trace[0].status == "no_evidence"
     assert result.trace[-1].tool_name == "neural.generate"
+
+
+
+def test_knowledge_search_can_reject_low_coverage_matches(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "plants.md").write_text(
+        "Plants use sunlight for photosynthesis and make glucose.",
+        encoding="utf-8",
+    )
+    knowledge = KnowledgeBase.from_directory(docs)
+
+    loose = knowledge.search("plants sunlight photosynthesis chlorophyll", min_coverage=0.5)
+    strict = knowledge.search("plants sunlight photosynthesis chlorophyll", min_coverage=1.0)
+
+    assert loose
+    assert not strict
+    assert loose[0].coverage == 0.75
