@@ -1,5 +1,5 @@
 from atlas_ai.chat import _fit_prompt_history, make_prompt
-from atlas_ai.tokenizer import BPETokenizer, SPECIAL_TOKENS
+from atlas_ai.tokenizer import SPECIAL_TOKENS, BPETokenizer
 
 
 def test_make_prompt_honours_custom_system_instruction() -> None:
