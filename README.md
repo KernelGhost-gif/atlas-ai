@@ -160,7 +160,7 @@ The repository has two workflows:
 - Runs tokenizer, attention, generation and training tests.
 - Performs a short CPU training test from random initialization.
 - Saves and reloads a checkpoint, then verifies generation.
-- After tests pass on `main`, automatically streams 10,000 UltraChat conversations and trains a 1K-token vocabulary, 160-wide, four-layer Transformer for 50,000 updates.
+- Runs the 50,000-step bootstrap only when core model, tokenizer, data or training code changes on `main`; tool, documentation and interface-only changes skip the expensive retraining step.
 - Uploads the resulting `atlas-checkpoint` artifact for 90 days.
 - Publishes `atlas.pt` and `tokenizer.json` to the persistent GitHub Release tagged `atlas-bootstrap`.
 

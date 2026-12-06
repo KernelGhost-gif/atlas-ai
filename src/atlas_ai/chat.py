@@ -121,13 +121,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    model, tokenizer, device, step = load_checkpoint(args.checkpoint, args.device)
-    print(f"Atlas loaded on {device} (training step {step}).")
+    model_cache: tuple[AtlasModel, BPETokenizer, torch.device, int] | None = None
     knowledge_base = (
         KnowledgeBase.load(args.knowledge_index) if args.knowledge_index else None
     )
 
     def generate(history: list[dict[str, str]]) -> str:
+        nonlocal model_cache
+        if model_cache is None:
+            model_cache = load_checkpoint(args.checkpoint, args.device)
+            model, _, device, step = model_cache
+            print(f"Loaded neural model on {device} (training step {step}).")
+        model, tokenizer, device, _ = model_cache
         return reply(
             model,
             tokenizer,
@@ -163,8 +168,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if knowledge_base is not None:
         print(f"Loaded local knowledge index ({len(knowledge_base.chunks):,} chunks).")
     print(
-        "Atlas is ready. Calculator and local knowledge search are enabled. "
-        "Type /reset to clear the conversation or /exit to quit.\n"
+        "Atlas agent ready. Calculator is enabled; the neural model loads only "
+        "when a question needs it. Type /reset to clear context or /exit to quit.\n"
     )
     while True:
         try:

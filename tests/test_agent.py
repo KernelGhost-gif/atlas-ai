@@ -18,6 +18,10 @@ def test_calculator_extracts_expressions_from_natural_language() -> None:
     assert answer == "Calculated with Atlas's calculator:\n2 + 2 = 4"
 
 
+def test_calculator_does_not_treat_dates_as_subtraction() -> None:
+    assert calculate_question("What happened on 2026-12-06?") is None
+
+
 def test_calculator_can_solve_multiple_expressions() -> None:
     answer = calculate_question("Calculate 2 + 2 and 3 * 4.")
     assert answer is not None

@@ -99,6 +99,10 @@ def _extract_expressions(query: str) -> list[str]:
     candidates: list[str] = []
     for match in _MATH_CANDIDATE.finditer(query):
         candidate = match.group().strip().rstrip(" .").replace(",", "")
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", candidate):
+            continue
+        if re.fullmatch(r"\d{3}-\d{3}-\d{4}", candidate):
+            continue
         if not any(symbol in candidate for symbol in "+-*/%"):
             continue
         try:
