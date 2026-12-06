@@ -136,7 +136,12 @@ def _fit_prompt_history(
         system_messages = [dict(system_messages[-1])]
         system_messages[0]["content"] = tokenizer.decode(system_tokens[:system_budget])
     else:
-        system_messages = [{"role": "system", "content": tokenizer.decode(system_tokens[:system_budget])}]
+        system_messages = [
+            {
+                "role": "system",
+                "content": tokenizer.decode(system_tokens[:system_budget]),
+            }
+        ]
     conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
 
     prompt_ids = encode_current()
