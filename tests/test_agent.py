@@ -386,10 +386,10 @@ def test_table_filter_handles_quoted_values_and_combines_with_grouping(
     data = tmp_path / "tables"
     data.mkdir()
     (data / "orders.csv").write_text(
-        "region,category,revenue\\n"
-        "South,Food,100\\n"
-        "South,Travel,300\\n"
-        "North,Food,1000\\n",
+        "region,category,revenue\n"
+        "South,Food,100\n"
+        "South,Travel,300\n"
+        "North,Food,1000\n",
         encoding="utf-8",
     )
     catalog = TableCatalog.from_directory(data)
