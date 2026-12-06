@@ -75,28 +75,15 @@ def make_prompt(history: list[dict[str, str]]) -> str:
     return "".join(parts)
 
 
-def _trim_token_sequence(
-    token_ids: list[int],
-    max_tokens: int,
-    tokenizer: BPETokenizer,
-) -> list[int]:
-    if len(token_ids) <= max_tokens:
-        return token_ids
-    marker = tokenizer.encode("\n[...]\n")
-    available = max(1, max_tokens - len(marker))
-    head_count = max(1, int(available * 0.7))
-    tail_count = max(0, available - head_count)
-    if tail_count:
-        return token_ids[:head_count] + marker + token_ids[-tail_count:]
-    return token_ids[:head_count]
-
-
 def _fit_prompt_history(
     history: list[dict[str, str]],
     tokenizer: BPETokenizer,
     block_size: int,
 ) -> list[int]:
-    """Keep the system instruction and newest turn while dropping old context first."""
+    """Preserve the instruction and newest question under a strict token budget."""
+    if block_size < 2:
+        raise ValueError("block_size must be at least 2.")
+
     system_messages = [
         dict(message)
         for message in history
@@ -116,35 +103,56 @@ def _fit_prompt_history(
         conversation = conversation[2:]
         prompt_ids = encode_current()
 
-    if len(prompt_ids) > block_size and len(conversation) > 1:
+    if len(prompt_ids) <= block_size:
+        return prompt_ids
+
+    # At this point the newest user turn is more valuable than old assistant turns.
+    if conversation:
         conversation = conversation[-1:]
+    else:
+        conversation = [{"role": "user", "content": ""}]
+
+    system_text = (
+        system_messages[-1].get("content", "")
+        if system_messages
+        else DEFAULT_SYSTEM_PROMPT
+    )
+    user_text = conversation[-1].get("content", "")
+    system_tokens = tokenizer.encode(system_text)
+    user_tokens = tokenizer.encode(user_text)
+
+    # Measure the framing cost with empty message bodies before allocating content.
+    skeleton = tokenizer.encode(
+        make_prompt([
+            {"role": "system", "content": ""},
+            {"role": "user", "content": ""},
+        ])
+    )
+    content_budget = max(1, block_size - len(skeleton))
+    system_budget = min(len(system_tokens), max(1, content_budget // 4))
+    user_budget = max(1, content_budget - system_budget)
+
+    if system_messages:
+        system_messages = [dict(system_messages[-1])]
+        system_messages[0]["content"] = tokenizer.decode(system_tokens[:system_budget])
+    else:
+        system_messages = [{"role": "system", "content": tokenizer.decode(system_tokens[:system_budget])}]
+    conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
+
+    prompt_ids = encode_current()
+    # Token boundaries can shift around the framing newlines; shave the user text
+    # until the encoded prompt fits exactly rather than slicing off its end.
+    while len(prompt_ids) > block_size and user_budget > 1:
+        user_budget -= 1
+        conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
         prompt_ids = encode_current()
 
-    if len(prompt_ids) > block_size and conversation:
-        latest = conversation[-1]
-        content_ids = tokenizer.encode(latest.get("content", ""))
-        excess = len(prompt_ids) - block_size
-        budget = max(8, len(content_ids) - excess - 4)
-        if len(content_ids) > budget:
-            latest["content"] = tokenizer.decode(
-                _trim_token_sequence(content_ids, budget, tokenizer)
-            )
-            prompt_ids = encode_current()
+    while len(prompt_ids) > block_size and system_budget > 1:
+        system_budget -= 1
+        system_messages[-1]["content"] = tokenizer.decode(system_tokens[:system_budget])
+        prompt_ids = encode_current()
 
-    if len(prompt_ids) > block_size and system_messages:
-        system = system_messages[-1]
-        content_ids = tokenizer.encode(system.get("content", ""))
-        excess = len(prompt_ids) - block_size
-        budget = max(8, len(content_ids) - excess - 4)
-        if len(content_ids) > budget:
-            system["content"] = tokenizer.decode(
-                _trim_token_sequence(content_ids, budget, tokenizer)
-            )
-            prompt_ids = encode_current()
-
-    if len(prompt_ids) > block_size:
-        prompt_ids = prompt_ids[-block_size:]
-    return prompt_ids
+    return prompt_ids[:block_size]
 
 
 def reply(
