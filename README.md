@@ -135,7 +135,7 @@ Examples of tool-routed requests:
 
 The calculator accepts numeric constants, parentheses, unary signs, and `+`, `-`, `*`, `/`, `//`, `%` and `**`. It uses Python's AST parser with an explicit arithmetic allow-list; it does not use `eval` or execute user code. The document index stays local and does not make network requests. Retrieval returns source excerpts rather than claiming unsupported facts. Search also reports query-term coverage and can abstain when a passage matches too little of the request.
 
-Atlas can also analyze local CSV tables. Pass `--tables-dir ./data` to load them. Supported operations include average, median, sum, minimum, maximum, row count and grouped aggregates such as `average marks by subject`. It supports exact filters such as `where region is South`, and can chain an aggregate into a percentage adjustment, for example `average revenue including 18% GST`. When more than one numeric column is present, specify which column to analyze. Ambiguous table selection and filters with no matching rows are reported rather than guessed. The table tool reads files only and reports the source filename and number of rows used.
+Atlas can also analyze local CSV tables. Pass `--tables-dir ./data` to load them. Supported operations include average, median, sum, minimum, maximum, row count and grouped aggregates such as `average marks by subject`. It supports exact filters such as `where region is South`, and can chain an aggregate into a percentage adjustment, for example `average revenue including 18% GST`. When more than one numeric column is present, specify which column to analyze. Ambiguous table selection and filters with no matching rows are reported rather than guessed. The table tool reads files only and reports the source filename and number of rows used. Run `atlas-tables ./data` to inspect the loaded CSV files and row/column counts before chatting.
 
 For a multi-step comparison, Atlas creates a separate search step for each topic, checks the retrieved citations and marks the comparison as incomplete when one side has no supporting passage. Use `--show-trace` to display the plan, tool calls and verification statuses in the terminal.
 
@@ -261,7 +261,7 @@ atlas-ai/
 - **PyTorch is the numerical foundation.** Tensor operations, automatic differentiation and optimized attention kernels are library primitives; the Transformer layers, initialization, objective, optimizer loop and tokenizer training are implemented in this repository.
 - **Data is not knowledge magically acquired.** Quality depends on data, training duration, model capacity and evaluation. UltraChat is a practical starting corpus, not a guarantee of factual accuracy.
 - **No canned conversational responses.** Tests use fixed inputs to verify the software; the chat runtime generates tokens from the trained model.
-- **Not yet a production assistant.** There is no live web search, general code execution, autonomous multi-step tool planning, safety evaluation suite or large-scale alignment pipeline. Calculator and local retrieval tools are deliberately limited and deterministic.
+- **Not yet a production assistant.** Atlas does not have live web search, general code execution, open-ended autonomous planning, a comprehensive safety evaluation suite or a large-scale alignment pipeline. Its supported multi-step workflows are explicit and bounded: document comparison, CSV filtering/aggregation, and cited price retrieval followed by a percentage calculation.
 
 ## Roadmap
 
