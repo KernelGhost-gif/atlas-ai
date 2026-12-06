@@ -209,8 +209,8 @@ class TableCatalog:
     ) -> tuple[str, str] | None | bool:
         """Return (column, value), None for no filter, or False if ambiguous."""
         match = re.search(
-            r"\\bwhere\\s+(.+?)\\s+(?:is|equals|=)\\s+(.+?)"
-            r"(?=\\s+(?:by|including|plus|and then|then)\\b|[?.!,;]|$)",
+            r"\bwhere\s+(.+?)\s+(?:is|equals|=)\s+(.+?)"
+            r"(?=\s+(?:by|including|plus|and then|then)\b|[?.!,;]|$)",
             query,
             flags=re.IGNORECASE,
         )
@@ -225,7 +225,7 @@ class TableCatalog:
             None,
         )
         value = match.group(2).strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\\\"'":
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1].strip()
         if column is None or not value:
             return False
