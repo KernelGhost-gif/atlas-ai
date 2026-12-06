@@ -116,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--knowledge-index",
         help="optional index built with atlas-index for grounded local document search",
     )
+    parser.add_argument(
+        "--show-trace",
+        action="store_true",
+        help="display the task plan and tool verification trace",
+    )
     return parser
 
 
@@ -148,6 +153,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     agent = AtlasAgent(generate, knowledge_base)
     history: list[dict[str, str]] = []
 
+    def display_result(result) -> None:
+        if args.show_trace and result.plan is not None:
+            print(f"[plan: {result.plan.strategy}] {result.plan.goal}")
+            for step in result.trace:
+                print(
+                    f"  {step.step_id} | {step.tool_name} | "
+                    f"{step.status} | {step.detail}"
+                )
+
     def handle_prompt(text: str):
         history.append({"role": "user", "content": text})
         try:
@@ -160,6 +174,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.prompt:
         result = handle_prompt(args.prompt)
+        display_result(result)
         if result.tool_name:
             print(f"[tool: {result.tool_name}]")
         print(result.answer)
@@ -188,6 +203,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             continue
 
         result = handle_prompt(text)
+        display_result(result)
         label = f" [tool: {result.tool_name}]" if result.tool_name else ""
         print(f"Atlas{label}: {result.answer}\n")
 

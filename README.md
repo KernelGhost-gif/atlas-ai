@@ -132,7 +132,9 @@ Examples of tool-routed requests:
 - `How do plants use sunlight?` → knowledge search returns matching passages and their source line ranges when your indexed documents contain the answer.
 - Questions with no matching tool fall back to Atlas's language model.
 
-The calculator accepts numeric constants, parentheses, unary signs, and `+`, `-`, `*`, `/`, `//`, `%` and `**`. It uses Python's AST parser with an explicit arithmetic allow-list; it does not use `eval` or execute user code. The document index stays local and does not make network requests. Retrieval returns source excerpts rather than claiming unsupported facts.
+The calculator accepts numeric constants, parentheses, unary signs, and `+`, `-`, `*`, `/`, `//`, `%` and `**`. It uses Python's AST parser with an explicit arithmetic allow-list; it does not use `eval` or execute user code. The document index stays local and does not make network requests. Retrieval returns source excerpts rather than claiming unsupported facts. Search also reports query-term coverage and can abstain when a passage matches too little of the request.
+
+For a multi-step comparison, Atlas creates a separate search step for each topic, checks the retrieved citations and marks the comparison as incomplete when one side has no supporting passage. Use `--show-trace` to display the plan, tool calls and verification statuses in the terminal.
 
 ### 5. Talk to Atlas
 
