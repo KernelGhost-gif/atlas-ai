@@ -13,6 +13,7 @@ from atlas_ai.agent import AtlasAgent
 from atlas_ai.data import DEFAULT_SYSTEM_PROMPT
 from atlas_ai.knowledge import KnowledgeBase
 from atlas_ai.model import AtlasModel, ModelConfig
+from atlas_ai.tables import TableCatalog
 from atlas_ai.tokenizer import SPECIAL_TO_ID, SPECIAL_TOKENS, BPETokenizer
 from atlas_ai.train import select_device
 
@@ -121,6 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="display the task plan and tool verification trace",
     )
+    parser.add_argument(
+        "--tables-dir",
+        help="optional directory containing CSV files for deterministic analysis",
+    )
     return parser
 
 
@@ -129,6 +134,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     model_cache: tuple[AtlasModel, BPETokenizer, torch.device, int] | None = None
     knowledge_base = (
         KnowledgeBase.load(args.knowledge_index) if args.knowledge_index else None
+    )
+    table_catalog = (
+        TableCatalog.from_directory(args.tables_dir) if args.tables_dir else None
     )
 
     def generate(history: list[dict[str, str]]) -> str:
@@ -150,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.repetition_penalty,
         )
 
-    agent = AtlasAgent(generate, knowledge_base)
+    agent = AtlasAgent(generate, knowledge_base, table_catalog)
     history: list[dict[str, str]] = []
 
     def display_result(result) -> None:
@@ -182,6 +190,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if knowledge_base is not None:
         print(f"Loaded local knowledge index ({len(knowledge_base.chunks):,} chunks).")
+    if table_catalog is not None:
+        print(f"Loaded local CSV catalogue ({len(table_catalog.tables):,} table(s)).")
     print(
         "Atlas agent ready. Calculator is enabled; the neural model loads only "
         "when a question needs it. Type /reset to clear context or /exit to quit.\n"

@@ -46,7 +46,11 @@ def _comparison_topics(query: str) -> tuple[str, str] | None:
     return None
 
 
-def build_plan(query: str, has_knowledge: bool) -> TaskPlan:
+def build_plan(
+    query: str,
+    has_knowledge: bool,
+    has_tables: bool = False,
+) -> TaskPlan:
     """Create a bounded plan from supported intent patterns; never invent tools."""
     calculation = calculate_question(query)
     if calculation is not None:
@@ -65,6 +69,31 @@ def build_plan(query: str, has_knowledge: bool) -> TaskPlan:
                     "verify.calculation",
                     query,
                     "Validate the calculator result.",
+                ),
+            ),
+        )
+
+    if has_tables and re.search(
+        r"\\b(average|mean|median|sum|total|maximum|max|highest|largest|"
+        r"minimum|min|lowest|smallest|count|how many|summary|summarize|describe)\\b",
+        query,
+        flags=re.IGNORECASE,
+    ):
+        return TaskPlan(
+            strategy="table",
+            goal="Analyze local CSV data and verify the result.",
+            steps=(
+                PlanStep(
+                    "step-1",
+                    "table.analyze",
+                    query,
+                    "Compute the requested statistic from CSV rows.",
+                ),
+                PlanStep(
+                    "verify",
+                    "verify.table",
+                    query,
+                    "Check the result against the source table and row count.",
                 ),
             ),
         )

@@ -21,6 +21,7 @@ dev = ["pytest>=8.0", "ruff>=0.9"]
 atlas-train = "atlas_ai.train:main"
 atlas-chat = "atlas_ai.chat:main"
 atlas-index = "atlas_ai.knowledge:main"
+atlas-tables = "atlas_ai.tables:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

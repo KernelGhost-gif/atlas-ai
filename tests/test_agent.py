@@ -200,3 +200,86 @@ def test_knowledge_search_can_reject_low_coverage_matches(tmp_path: Path) -> Non
     assert loose
     assert not strict
     assert loose[0].coverage == 0.75
+
+
+
+def test_table_analyzer_computes_exact_statistics_and_grouped_averages(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "exam_scores.csv").write_text(
+        "student,subject,marks\n"
+        "Asha,Math,90\n"
+        "Ravi,Math,70\n"
+        "Asha,Science,80\n"
+        "Ravi,Science,100\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+
+    average = catalog.analyze("What is the average marks?")
+    grouped = catalog.analyze("Calculate average marks by subject.")
+    total = catalog.analyze("What is the total marks?")
+
+    assert average is not None
+    assert "Average marks in exam_scores.csv: 85" in average.answer
+    assert average.rows_used == 4
+    assert grouped is not None
+    assert "Math: 80" in grouped.answer
+    assert "Science: 90" in grouped.answer
+    assert total is not None
+    assert "Total marks in exam_scores.csv: 340" in total.answer
+
+
+def test_table_analyzer_requires_column_when_multiple_numeric_columns_exist(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "budget.csv").write_text(
+        "department,budget,actual\n"
+        "A,100,90\n"
+        "B,200,210\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+
+    result = catalog.analyze("What is the average?")
+
+    assert result is not None
+    assert "Please specify which numeric column" in result.answer
+
+
+def test_agent_routes_csv_analysis_before_neural_generation(tmp_path: Path) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "sales.csv").write_text(
+        "item,revenue\n"
+        "A,100\n"
+        "B,200\n"
+        "C,300\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+    generator_calls: list[list[dict[str, str]]] = []
+    agent = AtlasAgent(
+        lambda history: generator_calls.append(history) or "neural fallback",
+        table_catalog=catalog,
+    )
+
+    result = agent.respond(
+        "What is the average revenue?",
+        [{"role": "user", "content": "What is the average revenue?"}],
+    )
+
+    assert result.tool_name == "table.analyze"
+    assert "Average revenue in sales.csv: 200" in result.answer
+    assert result.trace[-1].status == "passed"
+    assert not generator_calls

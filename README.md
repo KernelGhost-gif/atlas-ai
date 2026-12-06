@@ -57,6 +57,7 @@ flowchart TD
 | Inference | Autoregressive sampling with temperature, top-k, top-p and repetition control |
 | Tool routing | Deterministic calculator plus optional local document retrieval |
 | Retrieval | BM25 search over Markdown, TXT and RST files with file/line citations |
+| Data analysis | Read-only CSV statistics, group-by summaries and row counts |
 | Runtime | CPU, CUDA and Apple MPS device selection |
 | Automation | CI tests, automatic bootstrap training, manual training and persistent checkpoint release |
 
@@ -123,7 +124,7 @@ atlas-index ./my-notes --output ./atlas-knowledge.json
 Then start chat with the index enabled:
 
 ```bash
-atlas-chat --checkpoint checkpoints/atlas --knowledge-index ./atlas-knowledge.json
+atlas-chat --checkpoint checkpoints/atlas --knowledge-index ./atlas-knowledge.json --tables-dir ./my-csvs --show-trace
 ```
 
 Examples of tool-routed requests:
@@ -133,6 +134,8 @@ Examples of tool-routed requests:
 - Questions with no matching tool fall back to Atlas's language model.
 
 The calculator accepts numeric constants, parentheses, unary signs, and `+`, `-`, `*`, `/`, `//`, `%` and `**`. It uses Python's AST parser with an explicit arithmetic allow-list; it does not use `eval` or execute user code. The document index stays local and does not make network requests. Retrieval returns source excerpts rather than claiming unsupported facts. Search also reports query-term coverage and can abstain when a passage matches too little of the request.
+
+Atlas can also analyze local CSV tables. Pass `--tables-dir ./data` to load them. Supported operations include average, median, sum, minimum, maximum, row count and grouped aggregates such as `average marks by subject`. When more than one numeric column is present, specify which column to analyze. The table tool reads files only and reports the source filename and number of rows used.
 
 For a multi-step comparison, Atlas creates a separate search step for each topic, checks the retrieved citations and marks the comparison as incomplete when one side has no supporting passage. Use `--show-trace` to display the plan, tool calls and verification statuses in the terminal.
 
@@ -234,6 +237,8 @@ atlas-ai/
 │   ├── ci.yml
 │   └── train.yml
 ├── src/atlas_ai/
+│   ├── tables.py            # deterministic CSV analysis
+│   ├── planning.py          # bounded task planning
 │   ├── agent.py            # deterministic tool routing + model fallback
 │   ├── tools.py            # restricted arithmetic calculator
 │   ├── knowledge.py        # local BM25 retrieval + index CLI
@@ -268,6 +273,8 @@ atlas-ai/
 - [x] GitHub Actions CI and manual training workflow
 - [x] Safe calculator tool with arithmetic evaluation
 - [x] Offline BM25 knowledge retrieval with source citations
+- [x] CSV statistics and grouped aggregates with row-count provenance
+- [x] Multi-step comparison plans with source verification
 - [ ] Larger curated and independently evaluated training corpus
 - [x] Atomic checkpoints, optimizer/RNG state and exact-data resume
 - [x] Conversation-level validation split and training metrics

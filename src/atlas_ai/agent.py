@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from atlas_ai.knowledge import KnowledgeBase, KnowledgeHit
 from atlas_ai.planning import TaskPlan, build_plan
+from atlas_ai.tables import TableCatalog
 from atlas_ai.tools import calculate_question
 
 
@@ -34,9 +35,11 @@ class AtlasAgent:
         self,
         generator: Callable[[list[dict[str, str]]], str],
         knowledge_base: KnowledgeBase | None = None,
+        table_catalog: TableCatalog | None = None,
     ) -> None:
         self.generator = generator
         self.knowledge_base = knowledge_base
+        self.table_catalog = table_catalog
 
     @staticmethod
     def _citation(hit: KnowledgeHit) -> str:
@@ -213,7 +216,11 @@ class AtlasAgent:
         query: str,
         history: list[dict[str, str]],
     ) -> AgentResult:
-        plan = build_plan(query, self.knowledge_base is not None)
+        plan = build_plan(
+            query,
+            self.knowledge_base is not None,
+            self.table_catalog is not None,
+        )
         if plan.strategy == "calculate":
             calculation = calculate_question(query)
             if calculation is None:
@@ -245,6 +252,42 @@ class AtlasAgent:
                         "verify.calculation",
                         "passed",
                         "Result came from deterministic arithmetic evaluation.",
+                    ),
+                ),
+            )
+
+        if plan.strategy == "table" and self.table_catalog is not None:
+            table_result = self.table_catalog.analyze(query)
+            if table_result is not None:
+                status = "success" if table_result.rows_used else "needs_clarification"
+                detail = (
+                    f"{table_result.operation} on {table_result.source}; "
+                    f"{table_result.rows_used:,} row(s) used."
+                )
+                return AgentResult(
+                    table_result.answer,
+                    tool_name="table.analyze",
+                    sources=(table_result.source,),
+                    plan=plan,
+                    trace=(
+                        StepTrace("step-1", "table.analyze", status, detail),
+                        StepTrace(
+                            "verify",
+                            "verify.table",
+                            "passed" if status == "success" else "partial",
+                            "Result was calculated from the loaded CSV rows.",
+                        ),
+                    ),
+                )
+            return AgentResult(
+                self.generator(history),
+                plan=plan,
+                trace=(
+                    StepTrace(
+                        "fallback",
+                        "neural.generate",
+                        "used",
+                        "No supported table operation or unambiguous dataset was found.",
                     ),
                 ),
             )
