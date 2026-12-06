@@ -36,7 +36,9 @@ def test_coding_history_uses_specialized_system_instruction() -> None:
 
 
 def test_code_extraction_and_syntax_validation() -> None:
-    block = extract_code_block("Use this implementation:\n\n```python\ndef add(a, b):\n    return a + b\n```")
+    block = extract_code_block(
+        "Use this implementation:\n\n```python\ndef add(a, b):\n    return a + b\n```"
+    )
 
     assert block is not None
     assert block.language == "python"
