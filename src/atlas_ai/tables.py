@@ -9,11 +9,15 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean, median, pstdev
 
 
 def _words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+def _normalize(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
 
 
 def _number(value: str | None) -> float | None:
@@ -52,6 +56,8 @@ class TableResult:
     source: str
     operation: str
     rows_used: int
+    value: float | None = None
+    filter_applied: str | None = None
 
 
 class TableCatalog:
@@ -91,7 +97,7 @@ class TableCatalog:
                         for field in (reader.fieldnames or ())
                         if field and field.strip()
                     )
-                    if not columns:
+                    if not columns or len(set(columns)) != len(columns):
                         continue
                     rows: list[dict[str, str]] = []
                     truncated = False
@@ -145,12 +151,15 @@ class TableCatalog:
         if len(self.tables) == 1:
             return self.tables[0]
         query_terms = _words(query)
-        ranked = [
-            (len(query_terms & _words(Path(table.source).stem)), table)
-            for table in self.tables
-        ]
+        ranked = []
+        for table in self.tables:
+            filename_terms = _words(Path(table.source).stem)
+            column_terms = set().union(*(_words(column) for column in table.columns))
+            score = 3 * len(query_terms & filename_terms)
+            score += len(query_terms & column_terms)
+            ranked.append((score, table))
         ranked.sort(key=lambda item: item[0], reverse=True)
-        if not ranked or ranked[0][0] == 0:
+        if ranked[0][0] == 0:
             return None
         if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
             return None
@@ -158,7 +167,6 @@ class TableCatalog:
 
     @staticmethod
     def _operation(query: str) -> str | None:
-        text = query.casefold()
         patterns = (
             ("average", r"\b(average|mean)\b"),
             ("median", r"\bmedian\b"),
@@ -169,7 +177,7 @@ class TableCatalog:
             ("summary", r"\b(summarize|summary|describe)\b"),
         )
         for operation, pattern in patterns:
-            if re.search(pattern, text):
+            if re.search(pattern, query, re.IGNORECASE):
                 return operation
         return None
 
@@ -195,6 +203,43 @@ class TableCatalog:
         return ranked[0][1]
 
     @staticmethod
+    def _filter_spec(
+        table: CsvTable,
+        query: str,
+    ) -> tuple[str, str] | None | bool:
+        """Return (column, value), None for no filter, or False if ambiguous."""
+        match = re.search(
+            r"\bwhere\s+(.+?)\s+(?:is|equals|=)\s+"
+            r"(?:'([^']+)'|\\"([^\\"]+)\\"|(.+?))"
+            r"(?=\s+by\s+|[?.!,;]|$)",
+            query,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        requested_column = _normalize(match.group(1))
+        column = next(
+            (
+                name for name in table.columns
+                if _normalize(name) == requested_column
+            ),
+            None,
+        )
+        value = next((item for item in match.groups()[1:] if item is not None), "")
+        value = value.strip().strip("\\"' ")
+        if column is None or not value:
+            return False
+        return column, value
+
+    @staticmethod
+    def _matches_filter(actual: str, expected: str) -> bool:
+        left_number = _number(actual)
+        right_number = _number(expected)
+        if left_number is not None and right_number is not None:
+            return math.isclose(left_number, right_number, rel_tol=1e-9, abs_tol=1e-9)
+        return actual.strip().casefold() == expected.strip().casefold()
+
+    @staticmethod
     def _group_column(table: CsvTable, query: str) -> str | None:
         match = re.search(
             r"\bby\s+([a-z0-9_ -]+?)(?:[?.!,;]|$)",
@@ -203,11 +248,11 @@ class TableCatalog:
         )
         if not match:
             return None
-        candidates = tuple(
-            column for column in table.columns
-            if column not in table.numeric_columns
+        requested = _normalize(match.group(1))
+        return next(
+            (column for column in table.columns if _normalize(column) == requested),
+            None,
         )
-        return TableCatalog._match_column(candidates, match.group(1).strip())
 
     @staticmethod
     def _aggregate(values: list[float], operation: str) -> float | int | None:
@@ -236,52 +281,79 @@ class TableCatalog:
         if table is None:
             return None
 
-        truncated_note = ""
-        if table.truncated:
-            truncated_note = (
-                f" Only the first {len(table.rows):,} rows were loaded "
-                "because the safety limit was reached."
+        filter_spec = self._filter_spec(table, query)
+        if filter_spec is False:
+            return TableResult(
+                "The requested WHERE clause is ambiguous. Use: "
+                "'where column is value' with an exact column name.",
+                table.source,
+                operation,
+                0,
             )
+        rows = list(table.rows)
+        filter_label = None
+        if isinstance(filter_spec, tuple):
+            filter_column, filter_value = filter_spec
+            rows = [
+                row for row in rows
+                if self._matches_filter(row.get(filter_column, ""), filter_value)
+            ]
+            filter_label = f"{filter_column} = {filter_value}"
+        if not rows:
+            return TableResult(
+                f"No rows in {table.source} matched {filter_label or 'the request'}.",
+                table.source,
+                operation,
+                0,
+                filter_applied=filter_label,
+            )
+
+        filtered_note = f" Filter: {filter_label}." if filter_label else ""
+        truncated_note = (
+            f" Only the first {len(table.rows):,} rows were loaded "
+            "because the safety limit was reached."
+            if table.truncated
+            else ""
+        )
+        group_column = self._group_column(table, query)
+
         if operation == "summary":
-            summaries: list[str] = []
+            summaries = []
             for column in table.numeric_columns:
                 values = [
-                    number
-                    for row in table.rows
+                    number for row in rows
                     if (number := _number(row.get(column))) is not None
                 ]
                 if values:
                     summaries.append(
                         f"{column}: count {len(values)}, "
                         f"mean {_format_number(mean(values))}, "
+                        f"median {_format_number(median(values))}, "
+                        f"stddev {_format_number(pstdev(values))}, "
                         f"min {_format_number(min(values))}, "
                         f"max {_format_number(max(values))}"
                     )
-            if not summaries:
-                answer = (
-                    f"{table.source}: {len(table.rows):,} row(s), "
-                    f"columns: {', '.join(table.columns)}.{truncated_note}"
-                )
-            else:
-                answer = (
-                    f"Summary of {table.source} ({len(table.rows):,} row(s)):\n"
-                    + "\n".join(summaries)
-                    + truncated_note
-                )
-            return TableResult(answer, table.source, operation, len(table.rows))
+            answer = (
+                f"Summary of {table.source} ({len(rows):,} row(s)):\n"
+                + ("\n".join(summaries) if summaries else "No numeric columns.")
+                + filtered_note
+                + truncated_note
+            )
+            return TableResult(
+                answer, table.source, operation, len(rows),
+                filter_applied=filter_label,
+            )
 
-        group_column = self._group_column(table, query)
         if operation == "count":
             if group_column:
                 groups: dict[str, int] = defaultdict(int)
-                for row in table.rows:
+                for row in rows:
                     label = row.get(group_column, "").strip() or "(blank)"
                     groups[label] += 1
                 lines = [
                     f"{label}: {count:,}"
                     for label, count in sorted(
-                        groups.items(),
-                        key=lambda item: item[0].casefold(),
+                        groups.items(), key=lambda item: item[0].casefold()
                     )
                 ]
                 answer = (
@@ -289,12 +361,14 @@ class TableCatalog:
                     + "\n".join(lines)
                 )
             else:
-                answer = f"{table.source} contains {len(table.rows):,} row(s)."
+                answer = f"{table.source} contains {len(rows):,} row(s)."
             return TableResult(
-                answer + truncated_note,
+                answer + filtered_note + truncated_note,
                 table.source,
                 operation,
-                len(table.rows),
+                len(rows),
+                float(len(rows)),
+                filter_label,
             )
 
         numeric_column = self._match_column(table.numeric_columns, query)
@@ -307,6 +381,7 @@ class TableCatalog:
                     table.source,
                     operation,
                     0,
+                    filter_applied=filter_label,
                 )
             else:
                 available = ", ".join(table.numeric_columns)
@@ -316,38 +391,35 @@ class TableCatalog:
                     table.source,
                     operation,
                     0,
+                    filter_applied=filter_label,
                 )
 
         if group_column:
             grouped_values: dict[str, list[float]] = defaultdict(list)
-            for row in table.rows:
+            for row in rows:
                 number = _number(row.get(numeric_column))
-                if number is None:
-                    continue
-                label = row.get(group_column, "").strip() or "(blank)"
-                grouped_values[label].append(number)
-            lines: list[str] = []
-            used_rows = 0
+                if number is not None:
+                    label = row.get(group_column, "").strip() or "(blank)"
+                    grouped_values[label].append(number)
+            lines = []
             for label, values in sorted(
-                grouped_values.items(),
-                key=lambda item: item[0].casefold(),
+                grouped_values.items(), key=lambda item: item[0].casefold()
             ):
                 aggregate = self._aggregate(values, operation)
-                if aggregate is None:
-                    continue
-                used_rows += len(values)
-                lines.append(
-                    f"{label}: {_format_number(float(aggregate))} "
-                    f"({len(values):,} value(s))"
-                )
+                if aggregate is not None:
+                    lines.append(
+                        f"{label}: {_format_number(float(aggregate))} "
+                        f"({len(values):,} value(s))"
+                    )
+            used_rows = sum(len(values) for values in grouped_values.values())
             answer = (
                 f"{operation.title()} {numeric_column} by {group_column} "
                 f"in {table.source}:\n" + "\n".join(lines)
             )
+            value = None
         else:
             values = [
-                number
-                for row in table.rows
+                number for row in rows
                 if (number := _number(row.get(numeric_column))) is not None
             ]
             aggregate = self._aggregate(values, operation)
@@ -357,19 +429,27 @@ class TableCatalog:
                     table.source,
                     operation,
                     0,
+                    filter_applied=filter_label,
                 )
             used_rows = len(values)
+            answer_label = (
+                "Total" if operation == "sum" and re.search(r"\btotal\b", query, re.I)
+                else operation.title()
+            )
             answer = (
-                f"{operation.title()} {numeric_column} in {table.source}: "
+                f"{answer_label} {numeric_column} in {table.source}: "
                 f"{_format_number(float(aggregate))} "
                 f"({used_rows:,} numeric row(s))."
             )
+            value = float(aggregate)
 
         return TableResult(
-            answer + truncated_note,
+            answer + filtered_note + truncated_note,
             table.source,
             operation,
             used_rows,
+            value,
+            filter_label,
         )
 
 

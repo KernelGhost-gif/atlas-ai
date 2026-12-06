@@ -46,56 +46,72 @@ def _comparison_topics(query: str) -> tuple[str, str] | None:
     return None
 
 
+def percentage_adjustment(query: str) -> float | None:
+    """Return a requested percentage increase only for explicit tax/markup language."""
+    if not re.search(r"\b(gst|tax|markup|mark-up|surcharge|increase)\b", query, re.I):
+        return None
+    if not re.search(r"\b(add|plus|include|including|increase|after|with)\b", query, re.I):
+        return None
+    match = re.search(r"(?<![\w.])(\d+(?:\.\d+)?)\s*%", query)
+    if not match:
+        return None
+    rate = float(match.group(1))
+    return rate if 0 <= rate <= 1000 else None
+
+
 def build_plan(
     query: str,
     has_knowledge: bool,
     has_tables: bool = False,
 ) -> TaskPlan:
     """Create a bounded plan from supported intent patterns; never invent tools."""
-    calculation = calculate_question(query)
-    if calculation is not None:
+    if calculate_question(query) is not None:
         return TaskPlan(
             strategy="calculate",
             goal="Evaluate the requested arithmetic exactly.",
             steps=(
                 PlanStep(
-                    "step-1",
-                    "calculator",
-                    query,
+                    "step-1", "calculator", query,
                     "Parse and evaluate arithmetic.",
                 ),
                 PlanStep(
-                    "verify",
-                    "verify.calculation",
-                    query,
+                    "verify", "verify.calculation", query,
                     "Validate the calculator result.",
                 ),
             ),
         )
 
-    if has_tables and re.search(
-        r"\\b(average|mean|median|sum|total|maximum|max|highest|largest|"
-        r"minimum|min|lowest|smallest|count|how many|summary|summarize|describe)\\b",
+    table_operation = re.search(
+        r"\b(average|mean|median|sum|total|maximum|max|highest|largest|"
+        r"minimum|min|lowest|smallest|count|how many|summary|summarize|describe)\b",
         query,
         flags=re.IGNORECASE,
-    ):
+    )
+    if has_tables and table_operation:
+        steps = [
+            PlanStep(
+                "step-1", "table.analyze", query,
+                "Compute the requested statistic from CSV rows.",
+            )
+        ]
+        rate = percentage_adjustment(query)
+        if rate is not None:
+            steps.append(
+                PlanStep(
+                    "step-2", "calculator.percentage", str(rate),
+                    f"Apply a {rate:g}% increase to the verified table result.",
+                )
+            )
+        steps.append(
+            PlanStep(
+                "verify", "verify.table", query,
+                "Check the result against the source table and row count.",
+            )
+        )
         return TaskPlan(
             strategy="table",
             goal="Analyze local CSV data and verify the result.",
-            steps=(
-                PlanStep(
-                    "step-1",
-                    "table.analyze",
-                    query,
-                    "Compute the requested statistic from CSV rows.",
-                ),
-                PlanStep(
-                    "verify",
-                    "verify.table",
-                    query,
-                    "Check the result against the source table and row count.",
-                ),
-            ),
+            steps=tuple(steps),
         )
 
     if has_knowledge:
@@ -107,21 +123,15 @@ def build_plan(
                 goal=f"Compare {first} with {second} using indexed sources.",
                 steps=(
                     PlanStep(
-                        "step-1",
-                        "knowledge.search",
-                        first,
+                        "step-1", "knowledge.search", first,
                         f"Find evidence about {first}.",
                     ),
                     PlanStep(
-                        "step-2",
-                        "knowledge.search",
-                        second,
+                        "step-2", "knowledge.search", second,
                         f"Find evidence about {second}.",
                     ),
                     PlanStep(
-                        "verify",
-                        "verify.sources",
-                        query,
+                        "verify", "verify.sources", query,
                         "Check each excerpt and citation.",
                     ),
                 ),
@@ -131,15 +141,11 @@ def build_plan(
             goal="Find relevant evidence in the local knowledge base.",
             steps=(
                 PlanStep(
-                    "step-1",
-                    "knowledge.search",
-                    query,
+                    "step-1", "knowledge.search", query,
                     "Retrieve relevant passages.",
                 ),
                 PlanStep(
-                    "verify",
-                    "verify.sources",
-                    query,
+                    "verify", "verify.sources", query,
                     "Check each excerpt and citation.",
                 ),
             ),
@@ -150,9 +156,7 @@ def build_plan(
         goal="Answer using the neural language model.",
         steps=(
             PlanStep(
-                "step-1",
-                "neural.generate",
-                query,
+                "step-1", "neural.generate", query,
                 "Generate an open-ended response.",
             ),
         ),

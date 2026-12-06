@@ -283,3 +283,95 @@ def test_agent_routes_csv_analysis_before_neural_generation(tmp_path: Path) -> N
     assert "Average revenue in sales.csv: 200" in result.answer
     assert result.trace[-1].status == "passed"
     assert not generator_calls
+
+
+
+def test_table_planner_routes_analytics_to_table_tool() -> None:
+    from atlas_ai.planning import build_plan
+
+    plan = build_plan("What is the average revenue?", False, True)
+
+    assert plan.strategy == "table"
+    assert plan.steps[0].tool == "table.analyze"
+
+
+def test_table_filter_and_tax_calculation_are_sequential_and_auditable(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "sales.csv").write_text(
+        "item,region,revenue\n"
+        "A,South,100\n"
+        "B,South,200\n"
+        "C,North,900\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+    agent = AtlasAgent(lambda history: "model fallback", table_catalog=catalog)
+
+    result = agent.respond(
+        "What is the average revenue where region is South including 18% GST?",
+        [{
+            "role": "user",
+            "content": (
+                "What is the average revenue where region is South "
+                "including 18% GST?"
+            ),
+        }],
+    )
+
+    assert result.tool_name == "table.analyze"
+    assert "Average revenue in sales.csv: 150" in result.answer
+    assert "Including 18% tax/GST: 177" in result.answer
+    assert result.trace[0].tool_name == "table.analyze"
+    assert result.trace[1].tool_name == "calculator.percentage"
+    assert result.trace[-1].status == "passed"
+
+
+def test_table_filter_reports_zero_matches_without_making_up_a_result(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "sales.csv").write_text(
+        "region,revenue\n"
+        "South,100\n"
+        "North,200\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+
+    result = catalog.analyze("What is the average revenue where region is West?")
+
+    assert result is not None
+    assert "No rows" in result.answer
+    assert result.value is None
+
+
+def test_multiple_csv_tables_require_an_unambiguous_filename_match(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "sales.csv").write_text(
+        "revenue\n100\n200\n",
+        encoding="utf-8",
+    )
+    (data / "expenses.csv").write_text(
+        "cost\n10\n20\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+
+    result = catalog.analyze("What is the average revenue in sales?")
+
+    assert result is not None
+    assert result.source == "sales.csv"
+    assert result.value == 150

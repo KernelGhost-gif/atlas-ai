@@ -259,25 +259,63 @@ class AtlasAgent:
         if plan.strategy == "table" and self.table_catalog is not None:
             table_result = self.table_catalog.analyze(query)
             if table_result is not None:
-                status = "success" if table_result.rows_used else "needs_clarification"
-                detail = (
-                    f"{table_result.operation} on {table_result.source}; "
-                    f"{table_result.rows_used:,} row(s) used."
+                status = (
+                    "success"
+                    if table_result.rows_used > 0
+                    else "needs_clarification"
+                )
+                trace = [
+                    StepTrace(
+                        "step-1",
+                        "table.analyze",
+                        status,
+                        f"{table_result.operation} on {table_result.source}; "
+                        f"{table_result.rows_used:,} row(s) used.",
+                    )
+                ]
+                answer = table_result.answer
+                rate = percentage_adjustment(query)
+                if rate is not None and table_result.value is not None:
+                    adjusted = calculate_expression(
+                        f"({table_result.value}) * (1 + ({rate}) / 100)"
+                    )
+                    formatted = (
+                        f"{int(adjusted):,}"
+                        if float(adjusted).is_integer()
+                        else f"{adjusted:,.2f}"
+                    )
+                    answer += f"\nIncluding {rate:g}% tax/GST: {formatted}"
+                    trace.append(
+                        StepTrace(
+                            "step-2",
+                            "calculator.percentage",
+                            "success",
+                            f"Applied a {rate:g}% increase using deterministic arithmetic.",
+                        )
+                    )
+                elif rate is not None:
+                    trace.append(
+                        StepTrace(
+                            "step-2",
+                            "calculator.percentage",
+                            "skipped",
+                            "The table operation did not produce one numeric result.",
+                        )
+                    )
+                trace.append(
+                    StepTrace(
+                        "verify",
+                        "verify.table",
+                        "passed" if status == "success" else "partial",
+                        "Result was calculated from the loaded CSV rows.",
+                    )
                 )
                 return AgentResult(
-                    table_result.answer,
+                    answer,
                     tool_name="table.analyze",
                     sources=(table_result.source,),
                     plan=plan,
-                    trace=(
-                        StepTrace("step-1", "table.analyze", status, detail),
-                        StepTrace(
-                            "verify",
-                            "verify.table",
-                            "passed" if status == "success" else "partial",
-                            "Result was calculated from the loaded CSV rows.",
-                        ),
-                    ),
+                    trace=tuple(trace),
                 )
             return AgentResult(
                 self.generator(history),
