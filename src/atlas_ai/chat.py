@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from atlas_ai.agent import AtlasAgent
+from atlas_ai.coding import CodeWorkspace
 from atlas_ai.data import DEFAULT_SYSTEM_PROMPT
 from atlas_ai.knowledge import KnowledgeBase
 from atlas_ai.model import AtlasModel, ModelConfig
@@ -207,6 +208,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--tables-dir",
         help="optional directory containing CSV files for deterministic analysis",
     )
+    parser.add_argument(
+        "--workspace",
+        help="optional root directory where explicitly requested code files may be saved",
+    )
     return parser
 
 
@@ -239,7 +244,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.repetition_penalty,
         )
 
-    agent = AtlasAgent(generate, knowledge_base, table_catalog)
+    coding_workspace = CodeWorkspace(args.workspace) if args.workspace else None
+    agent = AtlasAgent(
+        generate,
+        knowledge_base,
+        table_catalog,
+        coding_workspace=coding_workspace,
+    )
     history: list[dict[str, str]] = []
 
     def display_result(result) -> None:
@@ -273,6 +284,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"Loaded local knowledge index ({len(knowledge_base.chunks):,} chunks).")
     if table_catalog is not None:
         print(f"Loaded local CSV catalogue ({len(table_catalog.tables):,} table(s)).")
+    if coding_workspace is not None:
+        print(f"Code workspace enabled at {coding_workspace.root}.")
     print(
         "Atlas agent ready. Calculator is enabled; the neural model loads only "
         "when a question needs it. Type /reset to clear context or /exit to quit.\n"

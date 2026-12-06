@@ -7,6 +7,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from atlas_ai.answering import attach_source_citations, build_grounded_history
+from atlas_ai.coding import (
+    CodeWorkspace,
+    build_coding_history,
+    extract_code_block,
+    is_code_request,
+    requested_filename,
+    validate_code_block,
+)
 from atlas_ai.knowledge import KnowledgeBase, KnowledgeHit
 from atlas_ai.planning import TaskPlan, build_plan, percentage_adjustment
 from atlas_ai.tables import TableCatalog
@@ -60,10 +68,12 @@ class AtlasAgent:
         generator: Callable[[list[dict[str, str]]], str],
         knowledge_base: KnowledgeBase | None = None,
         table_catalog: TableCatalog | None = None,
+        coding_workspace: CodeWorkspace | None = None,
     ) -> None:
         self.generator = generator
         self.knowledge_base = knowledge_base
         self.table_catalog = table_catalog
+        self.coding_workspace = coding_workspace
 
     @staticmethod
     def _citation(hit: KnowledgeHit) -> str:
@@ -358,11 +368,155 @@ class AtlasAgent:
             trace=tuple(trace),
         )
 
+    def _run_coding(
+        self,
+        query: str,
+        history: list[dict[str, str]],
+    ) -> AgentResult:
+        coding_history = build_coding_history(query, history)
+        answer = self.generator(coding_history).strip()
+        block = extract_code_block(answer)
+        trace: list[StepTrace] = [
+            StepTrace(
+                "step-1",
+                "coding.generate",
+                "success" if block else "no_code_block",
+                "Generated a coding-focused response using the model.",
+            )
+        ]
+
+        validation_error = validate_code_block(block) if block else None
+        if block and validation_error:
+            trace.append(
+                StepTrace(
+                    "step-2",
+                    "coding.validate",
+                    "failed",
+                    validation_error,
+                )
+            )
+            repair_history = [
+                *coding_history[:-1],
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your previous code had this syntax error: {validation_error}\n"
+                        "Correct the implementation. Return the complete corrected code "
+                        "in one fenced block and do not claim it was executed."
+                    ),
+                },
+            ]
+            repaired = self.generator(repair_history).strip()
+            repaired_block = extract_code_block(repaired)
+            repaired_error = (
+                validate_code_block(repaired_block) if repaired_block else
+                "The repair response did not contain a fenced code block."
+            )
+            if repaired_block and not repaired_error:
+                answer = repaired
+                block = repaired_block
+                validation_error = None
+                trace.append(
+                    StepTrace(
+                        "step-3",
+                        "coding.validate",
+                        "passed",
+                        "The corrected code passed syntax validation.",
+                    )
+                )
+            else:
+                validation_error = repaired_error
+                answer = repaired or answer
+                trace.append(
+                    StepTrace(
+                        "step-3",
+                        "coding.validate",
+                        "failed",
+                        repaired_error,
+                    )
+                )
+        elif block:
+            trace.append(
+                StepTrace(
+                    "step-2",
+                    "coding.validate",
+                    "passed",
+                    "The code block passed available syntax validation.",
+                )
+            )
+
+        filename = requested_filename(query)
+        if filename:
+            if self.coding_workspace is None:
+                answer += (
+                    "\n\nNo file was written. Start Atlas with --workspace PATH "
+                    "to enable explicit file creation."
+                )
+                trace.append(
+                    StepTrace(
+                        "save",
+                        "coding.workspace",
+                        "not_configured",
+                        "No workspace was configured; generated code remains in the response.",
+                    )
+                )
+            elif block and validation_error is None:
+                overwrite = bool(re.search(r"\b(overwrite|replace)\b", query, re.I))
+                try:
+                    saved = self.coding_workspace.save(
+                        filename,
+                        block.source,
+                        overwrite=overwrite,
+                    )
+                except (OSError, ValueError) as exc:
+                    answer += f"\n\nFile was not saved: {exc}"
+                    trace.append(
+                        StepTrace(
+                            "save",
+                            "coding.workspace",
+                            "failed",
+                            str(exc),
+                        )
+                    )
+                else:
+                    relative = saved.relative_to(self.coding_workspace.root).as_posix()
+                    answer += f"\n\nSaved generated code to: {relative}."
+                    trace.append(
+                        StepTrace(
+                            "save",
+                            "coding.workspace",
+                            "success",
+                            f"Saved {relative}; code was not executed.",
+                        )
+                    )
+            else:
+                answer += (
+                    "\n\nNo file was written because the response did not pass "
+                    "syntax validation."
+                )
+                trace.append(
+                    StepTrace(
+                        "save",
+                        "coding.workspace",
+                        "skipped",
+                        "A fenced, syntax-valid code block is required before writing a file.",
+                    )
+                )
+
+        return AgentResult(
+            answer or "Atlas could not generate a code response.",
+            tool_name="coding.generate",
+            trace=tuple(trace),
+        )
+
     def respond(
         self,
         query: str,
         history: list[dict[str, str]],
     ) -> AgentResult:
+        if is_code_request(query):
+            return self._run_coding(query, history)
+
         plan = build_plan(
             query,
             self.knowledge_base is not None,

@@ -457,3 +457,33 @@ def test_knowledge_price_calculation_refuses_multiple_base_amounts(
     assert "multiple possible base amounts" in result.answer.lower()
     assert result.trace[1].status == "needs_clarification"
     assert "Including 18% tax/GST" not in result.answer
+
+
+
+def test_agent_routes_code_requests_and_saves_only_explicit_valid_files(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.coding import CodeWorkspace
+
+    query = (
+        "Write a Python script that prints 2 + 2 and save it as tools/add.py."
+    )
+    calls: list[list[dict[str, str]]] = []
+
+    def generator(history: list[dict[str, str]]) -> str:
+        calls.append(history)
+        return "A minimal implementation:\n\n```python\nprint(2 + 2)\n```"
+
+    agent = AtlasAgent(
+        generator,
+        coding_workspace=CodeWorkspace(tmp_path),
+    )
+    result = agent.respond(query, [{"role": "user", "content": query}])
+
+    output = tmp_path / "tools" / "add.py"
+    assert result.tool_name == "coding.generate"
+    assert output.read_text(encoding="utf-8") == "print(2 + 2)\n"
+    assert "Saved generated code" in result.answer
+    assert result.trace[-1].status == "success"
+    assert calls[0][0]["role"] == "system"
+    assert "software-engineering mode" in calls[0][0]["content"]

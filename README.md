@@ -301,3 +301,26 @@ The optional UltraChat 200k source dataset is separately declared MIT-licensed b
 
 
 When the same request is made against local notes instead of a CSV, Atlas retrieves a cited price/fee passage first, applies the percentage only when one distinct amount is present, and refuses to guess when multiple amounts are found.
+
+
+## Coding mode
+
+Atlas routes explicit programming requests through a dedicated software-engineering
+instruction. It asks the model for complete source code, checks Python and JSON syntax
+without executing the result, and makes one repair attempt when Python syntax is invalid.
+
+To allow Atlas to create files, configure a workspace:
+
+```bash
+atlas-chat --checkpoint ./checkpoints/atlas --workspace ./atlas-workspace
+```
+
+Then explicitly name the file in the request, for example:
+
+```text
+Write a Python script that prints 2 + 2 and save it as examples/add.py.
+```
+
+Files are written only inside the configured workspace. Existing files are not
+overwritten unless the request explicitly says to overwrite or replace them. Generated
+programs are never executed by Atlas; inspect and run them yourself.
