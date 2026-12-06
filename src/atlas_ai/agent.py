@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from atlas_ai.answering import attach_source_citations, build_grounded_history
 from atlas_ai.knowledge import KnowledgeBase, KnowledgeHit
 from atlas_ai.planning import TaskPlan, build_plan, percentage_adjustment
 from atlas_ai.tables import TableCatalog
@@ -135,28 +136,55 @@ class AtlasAgent:
                 trace=tuple(trace),
             )
 
-        sections = ["Comparison based on your indexed documents:"]
-        missing_topics = [topic for topic, hits in observations if not hits]
+        labelled_sources: dict[str, str] = {}
+        evidence_sections: list[str] = []
         for topic, hits in observations:
-            sections.append(f"\n**{topic}**")
-            if not hits:
-                sections.append(
-                    "No sufficiently relevant passage was found in the indexed documents."
+            evidence_sections.append(f"Topic: {topic}")
+            for hit in hits:
+                citation = self._citation(hit)
+                label = next(
+                    (
+                        existing_label
+                        for existing_label, existing_source in labelled_sources.items()
+                        if existing_source == citation
+                    ),
+                    None,
                 )
-                continue
-            sections.extend(self._render_passage(hit) for hit in hits)
+                if label is None:
+                    label = f"S{len(labelled_sources) + 1}"
+                    labelled_sources[label] = citation
+                excerpt = hit.text.strip()
+                if len(excerpt) > 420:
+                    excerpt = excerpt[:417].rsplit(" ", 1)[0] + "..."
+                evidence_sections.append(f"[{label}] {excerpt}")
 
+        latest_query = next(
+            (
+                item.get("content", "")
+                for item in reversed(history)
+                if item.get("role") == "user"
+            ),
+            plan.goal,
+        )
+        grounded_history = build_grounded_history(
+            latest_query,
+            history,
+            "\n".join(evidence_sections),
+            objective=plan.goal,
+        )
+        answer = attach_source_citations(
+            self.generator(grounded_history),
+            labelled_sources,
+        )
+
+        missing_topics = [topic for topic, hits in observations if not hits]
         if missing_topics:
-            sections.append(
-                "\nThis comparison is incomplete: the index did not provide enough "
+            answer += (
+                "\n\nThis comparison is incomplete: the index did not provide enough "
                 "evidence for " + ", ".join(missing_topics) + "."
             )
             verification_status = "partial"
         else:
-            sections.append(
-                "\nBoth topics have retrieved evidence. Compare the cited passages "
-                "rather than treating the excerpts as a complete account."
-            )
             verification_status = "passed"
 
         trace.append(
@@ -168,7 +196,7 @@ class AtlasAgent:
             )
         )
         return AgentResult(
-            "\n".join(sections),
+            answer,
             tool_name="knowledge.compare",
             sources=tuple(all_sources),
             plan=plan,
@@ -229,15 +257,36 @@ class AtlasAgent:
             )
 
         sources: list[str] = []
-        sections = ["Relevant passages from your local knowledge base:"]
+        labelled_sources: dict[str, str] = {}
+        evidence_sections: list[str] = []
         monetary_amounts: set[float] = set()
         for hit in hits:
             citation = self._citation(hit)
             if citation not in sources:
                 sources.append(citation)
-            sections.append(self._render_passage(hit))
+                label = f"S{len(labelled_sources) + 1}"
+                labelled_sources[label] = citation
+            else:
+                label = next(
+                    key for key, value in labelled_sources.items() if value == citation
+                )
+            excerpt = hit.text.strip()
+            if len(excerpt) > 420:
+                excerpt = excerpt[:417].rsplit(" ", 1)[0] + "..."
+            evidence_sections.append(f"[{label}] {excerpt}")
             monetary_amounts.update(_extract_monetary_amounts(hit.text))
 
+        grounded_history = build_grounded_history(
+            query,
+            history,
+            "\n\n".join(evidence_sections),
+            objective="Answer the question from the indexed documents and be explicit "
+            "about any information those documents do not contain.",
+        )
+        synthesized = self.generator(grounded_history)
+        sections = [
+            attach_source_citations(synthesized, labelled_sources)
+        ]
         rate = percentage_adjustment(query)
         tool_name = "knowledge.search"
         if rate is not None:

@@ -82,6 +82,8 @@ def test_agent_executes_tools_before_neural_generation(tmp_path: Path) -> None:
 
     def generator(history: list[dict[str, str]]) -> str:
         generator_calls.append(history)
+        if any("Retrieved evidence" in item.get("content", "") for item in history):
+            return "Plants use sunlight to make glucose through photosynthesis."
         return "neural fallback"
 
     agent = AtlasAgent(generator, knowledge)
@@ -99,7 +101,9 @@ def test_agent_executes_tools_before_neural_generation(tmp_path: Path) -> None:
     assert retrieval_result.tool_name == "knowledge.search"
     assert retrieval_result.sources == ("science.md:1-1",)
     assert "photosynthesis" in retrieval_result.answer
-    assert not generator_calls
+    assert "Sources:" in retrieval_result.answer
+    assert len(generator_calls) == 1
+    assert "[S1]" in generator_calls[0][-1]["content"]
 
     fallback = agent.respond(
         "Tell me a joke.",
@@ -107,7 +111,7 @@ def test_agent_executes_tools_before_neural_generation(tmp_path: Path) -> None:
     )
     assert fallback.tool_name is None
     assert fallback.answer == "neural fallback"
-    assert len(generator_calls) == 1
+    assert len(generator_calls) == 2
 
 
 def test_multi_step_comparison_researches_both_topics_and_returns_trace(
@@ -123,7 +127,12 @@ def test_multi_step_comparison_researches_both_topics_and_returns_trace(
         encoding="utf-8",
     )
     knowledge = KnowledgeBase.from_directory(docs)
-    agent = AtlasAgent(lambda history: "model fallback", knowledge)
+    def generator(history: list[dict[str, str]]) -> str:
+        assert "Solar energy" in history[-1]["content"]
+        assert "Wind energy" in history[-1]["content"]
+        return "Solar energy uses sunlight; wind energy uses moving air."
+
+    agent = AtlasAgent(generator, knowledge)
 
     result = agent.respond(
         "Compare solar energy and wind energy based on my notes.",
@@ -134,8 +143,8 @@ def test_multi_step_comparison_researches_both_topics_and_returns_trace(
     assert result.plan is not None
     assert result.plan.strategy == "compare"
     assert len([step for step in result.trace if step.tool_name == "knowledge.search"]) == 2
-    assert "Solar energy" in result.answer
-    assert "Wind energy" in result.answer
+    assert "Solar energy uses sunlight" in result.answer
+    assert "Sources:" in result.answer
     assert len(result.sources) == 1
     assert result.trace[-1].status == "passed"
 
@@ -159,6 +168,7 @@ def test_comparison_reports_missing_evidence_instead_of_inventing_it(
 
     assert result.tool_name == "knowledge.compare"
     assert "comparison is incomplete" in result.answer.lower()
+    assert "Sources:" in result.answer
     assert any(step.status == "no_evidence" for step in result.trace)
     assert result.trace[-1].status == "partial"
 

@@ -55,13 +55,95 @@ def load_checkpoint(
 
 
 def make_prompt(history: list[dict[str, str]]) -> str:
-    parts = [SPECIAL_TOKENS[1], DEFAULT_SYSTEM_PROMPT, "\n"]
+    system_messages = [
+        message.get("content", "").strip()
+        for message in history
+        if message.get("role") == "system" and message.get("content", "").strip()
+    ]
+    system_prompt = "\n".join(system_messages) if system_messages else DEFAULT_SYSTEM_PROMPT
+    parts = [SPECIAL_TOKENS[1], system_prompt, "\n"]
     for message in history:
         role = message.get("role")
+        if role == "system":
+            continue
+        if role not in {"user", "assistant"}:
+            continue
         marker = SPECIAL_TOKENS[2] if role == "user" else SPECIAL_TOKENS[3]
         parts.extend((marker, message.get("content", "").strip(), "\n"))
     parts.append(SPECIAL_TOKENS[3])
     return "".join(parts)
+
+
+def _trim_token_sequence(
+    token_ids: list[int],
+    max_tokens: int,
+    tokenizer: BPETokenizer,
+) -> list[int]:
+    if len(token_ids) <= max_tokens:
+        return token_ids
+    marker = tokenizer.encode("\n[...]\n")
+    available = max(1, max_tokens - len(marker))
+    head_count = max(1, int(available * 0.7))
+    tail_count = max(0, available - head_count)
+    if tail_count:
+        return token_ids[:head_count] + marker + token_ids[-tail_count:]
+    return token_ids[:head_count]
+
+
+def _fit_prompt_history(
+    history: list[dict[str, str]],
+    tokenizer: BPETokenizer,
+    block_size: int,
+) -> list[int]:
+    """Keep the system instruction and newest turn while dropping old context first."""
+    system_messages = [
+        dict(message)
+        for message in history
+        if message.get("role") == "system"
+    ]
+    conversation = [
+        dict(message)
+        for message in history
+        if message.get("role") in {"user", "assistant"}
+    ]
+
+    def encode_current() -> list[int]:
+        return tokenizer.encode(make_prompt(system_messages + conversation))
+
+    prompt_ids = encode_current()
+    while len(prompt_ids) > block_size and len(conversation) > 2:
+        conversation = conversation[2:]
+        prompt_ids = encode_current()
+
+    if len(prompt_ids) > block_size and len(conversation) > 1:
+        conversation = conversation[-1:]
+        prompt_ids = encode_current()
+
+    if len(prompt_ids) > block_size and conversation:
+        latest = conversation[-1]
+        content_ids = tokenizer.encode(latest.get("content", ""))
+        excess = len(prompt_ids) - block_size
+        budget = max(8, len(content_ids) - excess - 4)
+        if len(content_ids) > budget:
+            latest["content"] = tokenizer.decode(
+                _trim_token_sequence(content_ids, budget, tokenizer)
+            )
+            prompt_ids = encode_current()
+
+    if len(prompt_ids) > block_size and system_messages:
+        system = system_messages[-1]
+        content_ids = tokenizer.encode(system.get("content", ""))
+        excess = len(prompt_ids) - block_size
+        budget = max(8, len(content_ids) - excess - 4)
+        if len(content_ids) > budget:
+            system["content"] = tokenizer.decode(
+                _trim_token_sequence(content_ids, budget, tokenizer)
+            )
+            prompt_ids = encode_current()
+
+    if len(prompt_ids) > block_size:
+        prompt_ids = prompt_ids[-block_size:]
+    return prompt_ids
 
 
 def reply(
@@ -75,12 +157,11 @@ def reply(
     top_p: float = 0.9,
     repetition_penalty: float = 1.1,
 ) -> str:
-    working_history = list(history)
-    prompt_ids = tokenizer.encode(make_prompt(working_history))
-    while len(prompt_ids) > model.config.block_size and len(working_history) > 1:
-        working_history = working_history[2:]
-        prompt_ids = tokenizer.encode(make_prompt(working_history))
-    prompt_ids = prompt_ids[-model.config.block_size :]
+    prompt_ids = _fit_prompt_history(
+        history,
+        tokenizer,
+        model.config.block_size,
+    )
     input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     stop_ids = [
         tokenizer.eot_id,
