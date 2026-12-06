@@ -39,7 +39,8 @@ def _comparison_topics(query: str) -> tuple[str, str] | None:
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if not match:
             continue
-        left, right = (_clean_topic(match.group(1)), _clean_topic(match.group(2)))
+        left = _clean_topic(match.group(1))
+        right = _clean_topic(match.group(2))
         if left and right and left.casefold() != right.casefold():
             return left, right
     return None
@@ -53,34 +54,77 @@ def build_plan(query: str, has_knowledge: bool) -> TaskPlan:
             strategy="calculate",
             goal="Evaluate the requested arithmetic exactly.",
             steps=(
-                PlanStep("step-1", "calculator", query, "Parse and evaluate arithmetic."),
-                PlanStep("verify", "verify.calculation", query, "Validate the calculator result."),
+                PlanStep(
+                    "step-1",
+                    "calculator",
+                    query,
+                    "Parse and evaluate arithmetic.",
+                ),
+                PlanStep(
+                    "verify",
+                    "verify.calculation",
+                    query,
+                    "Validate the calculator result.",
+                ),
             ),
         )
 
     if has_knowledge:
         topics = _comparison_topics(query)
         if topics:
+            first, second = topics
             return TaskPlan(
                 strategy="compare",
-                goal=f"Compare {topics[0]} with {topics[1]} using indexed sources.",
+                goal=f"Compare {first} with {second} using indexed sources.",
                 steps=(
-                    PlanStep("step-1", "knowledge.search", topics[0], f"Find evidence about {topics[0]}."),
-                    PlanStep("step-2", "knowledge.search", topics[1], f"Find evidence about {topics[1]}."),
-                    PlanStep("verify", "verify.sources", query, "Check each excerpt and citation."),
+                    PlanStep(
+                        "step-1",
+                        "knowledge.search",
+                        first,
+                        f"Find evidence about {first}.",
+                    ),
+                    PlanStep(
+                        "step-2",
+                        "knowledge.search",
+                        second,
+                        f"Find evidence about {second}.",
+                    ),
+                    PlanStep(
+                        "verify",
+                        "verify.sources",
+                        query,
+                        "Check each excerpt and citation.",
+                    ),
                 ),
             )
         return TaskPlan(
             strategy="retrieve",
             goal="Find relevant evidence in the local knowledge base.",
             steps=(
-                PlanStep("step-1", "knowledge.search", query, "Retrieve relevant passages."),
-                PlanStep("verify", "verify.sources", query, "Check each excerpt and citation."),
+                PlanStep(
+                    "step-1",
+                    "knowledge.search",
+                    query,
+                    "Retrieve relevant passages.",
+                ),
+                PlanStep(
+                    "verify",
+                    "verify.sources",
+                    query,
+                    "Check each excerpt and citation.",
+                ),
             ),
         )
 
     return TaskPlan(
         strategy="language",
         goal="Answer using the neural language model.",
-        steps=(PlanStep("step-1", "neural.generate", query, "Generate an open-ended response."),),
+        steps=(
+            PlanStep(
+                "step-1",
+                "neural.generate",
+                query,
+                "Generate an open-ended response.",
+            ),
+        ),
     )
