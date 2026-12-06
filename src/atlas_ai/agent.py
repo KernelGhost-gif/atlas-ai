@@ -6,9 +6,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from atlas_ai.knowledge import KnowledgeBase, KnowledgeHit
-from atlas_ai.planning import TaskPlan, build_plan
+from atlas_ai.planning import TaskPlan, build_plan, percentage_adjustment
 from atlas_ai.tables import TableCatalog
-from atlas_ai.tools import calculate_question
+from atlas_ai.tools import calculate_expression, calculate_question
 
 
 @dataclass(frozen=True)

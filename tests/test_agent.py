@@ -375,3 +375,31 @@ def test_multiple_csv_tables_require_an_unambiguous_filename_match(
     assert result is not None
     assert result.source == "sales.csv"
     assert result.value == 150
+
+
+
+def test_table_filter_handles_quoted_values_and_combines_with_grouping(
+    tmp_path: Path,
+) -> None:
+    from atlas_ai.tables import TableCatalog
+
+    data = tmp_path / "tables"
+    data.mkdir()
+    (data / "orders.csv").write_text(
+        "region,category,revenue\\n"
+        "South,Food,100\\n"
+        "South,Travel,300\\n"
+        "North,Food,1000\\n",
+        encoding="utf-8",
+    )
+    catalog = TableCatalog.from_directory(data)
+
+    result = catalog.analyze(
+        'What is the total revenue where region is "South" by category?'
+    )
+
+    assert result is not None
+    assert result.filter_applied == "region = South"
+    assert "Food: 100" in result.answer
+    assert "Travel: 300" in result.answer
+    assert "1000" not in result.answer
