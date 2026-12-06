@@ -108,3 +108,77 @@ def test_agent_executes_tools_before_neural_generation(tmp_path: Path) -> None:
     assert fallback.tool_name is None
     assert fallback.answer == "neural fallback"
     assert len(generator_calls) == 1
+
+
+def test_multi_step_comparison_researches_both_topics_and_returns_trace(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "energy.md").write_text(
+        "# Solar energy\\n"
+        "Solar panels convert sunlight into electricity. Solar output depends on daylight.\\n"
+        "# Wind energy\\n"
+        "Wind turbines convert moving air into electricity. Wind output depends on wind speed.\\n",
+        encoding="utf-8",
+    )
+    knowledge = KnowledgeBase.from_directory(docs)
+    agent = AtlasAgent(lambda history: "model fallback", knowledge)
+
+    result = agent.respond(
+        "Compare solar energy and wind energy based on my notes.",
+        [{"role": "user", "content": "Compare solar energy and wind energy based on my notes."}],
+    )
+
+    assert result.tool_name == "knowledge.compare"
+    assert result.plan is not None
+    assert result.plan.strategy == "compare"
+    assert len([step for step in result.trace if step.tool_name == "knowledge.search"]) == 2
+    assert "Solar energy" in result.answer
+    assert "Wind energy" in result.answer
+    assert len(result.sources) == 1
+    assert result.trace[-1].status == "passed"
+
+
+def test_comparison_reports_missing_evidence_instead_of_inventing_it(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "solar.md").write_text(
+        "Solar panels convert sunlight into electricity.",
+        encoding="utf-8",
+    )
+    knowledge = KnowledgeBase.from_directory(docs)
+    agent = AtlasAgent(lambda history: "model fallback", knowledge)
+
+    result = agent.respond(
+        "Compare solar panels and wind turbines.",
+        [{"role": "user", "content": "Compare solar panels and wind turbines."}],
+    )
+
+    assert result.tool_name == "knowledge.compare"
+    assert "comparison is incomplete" in result.answer.lower()
+    assert any(step.status == "no_evidence" for step in result.trace)
+    assert result.trace[-1].status == "partial"
+
+
+def test_irrelevant_knowledge_query_falls_back_to_neural_model(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "science.md").write_text(
+        "Photosynthesis is the process plants use to make glucose.",
+        encoding="utf-8",
+    )
+    knowledge = KnowledgeBase.from_directory(docs)
+    agent = AtlasAgent(lambda history: "neural answer", knowledge)
+
+    result = agent.respond(
+        "Tell me a joke about a penguin.",
+        [{"role": "user", "content": "Tell me a joke about a penguin."}],
+    )
+
+    assert result.tool_name is None
+    assert result.answer == "neural answer"
+    assert result.trace[0].status == "no_evidence"
+    assert result.trace[-1].tool_name == "neural.generate"
