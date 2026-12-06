@@ -123,7 +123,7 @@ def _fit_prompt_history(
 
     # Measure the framing cost with empty message bodies before allocating content.
     skeleton = tokenizer.encode(
-        f"{SPECIAL_TOKENS[1]}\\n{SPECIAL_TOKENS[2]}\\n{SPECIAL_TOKENS[3]}"
+        f"{SPECIAL_TOKENS[1]}\n{SPECIAL_TOKENS[2]}\n{SPECIAL_TOKENS[3]}"
     )
     content_budget = max(1, block_size - len(skeleton))
     system_budget = min(len(system_tokens), max(1, content_budget // 4))
