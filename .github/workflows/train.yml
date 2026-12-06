@@ -63,10 +63,7 @@ jobs:
           ATLAS_EXAMPLE_LIMIT: ${{ inputs.examples || '10000' }}
         run: |
           set +e
-          python -m atlas_ai.prepare_data \\
-            --dataset HuggingFaceH4/ultrachat_200k \\
-            --output data/ultrachat.jsonl \\
-            --limit "$ATLAS_EXAMPLE_LIMIT"
+          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit "$ATLAS_EXAMPLE_LIMIT"
           prep_status=$?
           set -e
           if [ "$prep_status" -ne 0 ]; then
@@ -104,23 +101,7 @@ jobs:
 
       - name: Train Atlas with expanded capacity
         run: |
-          python -m atlas_ai.train \\
-            --data data/ultrachat.jsonl \\
-            --output artifacts/atlas \\
-            --steps "${{ inputs.steps || '50000' }}" \\
-            --vocab-size 1024 \\
-            --block-size 192 \\
-            --n-embd "${{ inputs.width || '192' }}" \\
-            --n-layer "${{ inputs.layers || '6' }}" \\
-            --n-head 4 \\
-            --batch-size 8 \\
-            --tokenizer-max-chars 1000000 \\
-            --eval-every 1000 \\
-            --eval-steps 10 \\
-            --save-every 2000 \\
-            --seed 1337 \\
-            --cpu-threads 2 \\
-            --device cpu
+          python -m atlas_ai.train --data data/ultrachat.jsonl --output artifacts/atlas --steps "\${{ inputs.steps || '50000' }}" --vocab-size 1024 --block-size 192 --n-embd "\${{ inputs.width || '192' }}" --n-layer "\${{ inputs.layers || '6' }}" --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000 --eval-every 1000 --eval-steps 10 --save-every 2000 --seed 1337 --cpu-threads 2 --device cpu
 
       - name: Evaluate generated responses
         run: |
@@ -229,17 +210,7 @@ jobs:
         run: |
           cp artifacts/atlas/best/atlas.pt artifacts/atlas-best.pt
           if gh release view atlas-bootstrap >/dev/null 2>&1; then
-            gh release upload atlas-bootstrap \\
-              artifacts/atlas/atlas.pt \\
-              artifacts/atlas/tokenizer.json \\
-              artifacts/atlas-best.pt \\
-              --clobber
+            gh release upload atlas-bootstrap artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json artifacts/atlas-best.pt --clobber
           else
-            gh release create atlas-bootstrap \\
-              artifacts/atlas/atlas.pt \\
-              artifacts/atlas/tokenizer.json \\
-              artifacts/atlas-best.pt \\
-              --target "$GITHUB_SHA" \\
-              --title "Atlas trained checkpoint" \\
-              --notes "Trained from random initialization. Download atlas.pt, atlas-best.pt, and tokenizer.json."
+            gh release create atlas-bootstrap artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json artifacts/atlas-best.pt --target "$GITHUB_SHA" --title "Atlas trained checkpoint" --notes "Trained from random initialization. Download atlas.pt, atlas-best.pt, and tokenizer.json."
           fi
