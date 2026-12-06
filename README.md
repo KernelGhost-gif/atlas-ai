@@ -298,3 +298,6 @@ The optional UltraChat 200k source dataset is separately declared MIT-licensed b
 *Start with random weights. Learn one token at a time.*
 
 </div>
+
+
+When the same request is made against local notes instead of a CSV, Atlas retrieves a cited price/fee passage first, applies the percentage only when one distinct amount is present, and refuses to guess when multiple amounts are found.

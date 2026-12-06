@@ -114,6 +114,36 @@ def build_plan(
             steps=tuple(steps),
         )
 
+    if (
+        has_knowledge
+        and percentage_adjustment(query) is not None
+        and re.search(r"\b(price|cost|fee|amount|rate)\b", query, re.I)
+    ):
+        return TaskPlan(
+            strategy="retrieve",
+            goal="Find one clearly labelled amount, apply the requested percentage, and cite it.",
+            steps=(
+                PlanStep(
+                    "step-1",
+                    "knowledge.search",
+                    query,
+                    "Find the source passage containing the requested price or fee.",
+                ),
+                PlanStep(
+                    "step-2",
+                    "calculator.percentage",
+                    query,
+                    "Apply the requested percentage only when the base amount is unambiguous.",
+                ),
+                PlanStep(
+                    "verify",
+                    "verify.sources",
+                    query,
+                    "Validate the source citation and calculation input.",
+                ),
+            ),
+        )
+
     if has_knowledge:
         topics = _comparison_topics(query)
         if topics:

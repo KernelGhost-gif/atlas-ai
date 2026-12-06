@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -9,6 +10,31 @@ from atlas_ai.knowledge import KnowledgeBase, KnowledgeHit
 from atlas_ai.planning import TaskPlan, build_plan, percentage_adjustment
 from atlas_ai.tables import TableCatalog
 from atlas_ai.tools import calculate_expression, calculate_question
+
+
+
+
+_MONEY_PATTERNS = (
+    re.compile(r"(?:₹|INR\b|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)", re.I),
+    re.compile(
+        r"\b(?:price|cost|fee|amount)\s*(?:is|of|:|=)?\s*"
+        r"(?:₹|INR\b|Rs\.?)?\s*([\d,]+(?:\.\d{1,2})?)",
+        re.I,
+    ),
+)
+
+
+def _extract_monetary_amounts(text: str) -> set[float]:
+    amounts: set[float] = set()
+    for pattern in _MONEY_PATTERNS:
+        for match in pattern.finditer(text):
+            try:
+                value = float(match.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            if value >= 0:
+                amounts.add(value)
+    return amounts
 
 
 @dataclass(frozen=True)
@@ -174,6 +200,23 @@ class AtlasAgent:
             )
         ]
         if not hits:
+            rate = percentage_adjustment(query)
+            if rate is not None:
+                trace.append(
+                    StepTrace(
+                        "step-2",
+                        "calculator.percentage",
+                        "skipped",
+                        "No cited source value was found; no calculation was attempted.",
+                    )
+                )
+                return AgentResult(
+                    "No matching source passage was found, so I cannot calculate "
+                    "a tax-adjusted amount from your notes.",
+                    tool_name="knowledge.search",
+                    plan=plan,
+                    trace=tuple(trace),
+                )
             trace.append(
                 StepTrace(
                     "fallback",
@@ -190,11 +233,69 @@ class AtlasAgent:
 
         sources: list[str] = []
         sections = ["Relevant passages from your local knowledge base:"]
+        monetary_amounts: set[float] = set()
         for hit in hits:
             citation = self._citation(hit)
             if citation not in sources:
                 sources.append(citation)
             sections.append(self._render_passage(hit))
+            monetary_amounts.update(_extract_monetary_amounts(hit.text))
+
+        rate = percentage_adjustment(query)
+        tool_name = "knowledge.search"
+        if rate is not None:
+            if len(monetary_amounts) == 1:
+                base_amount = next(iter(monetary_amounts))
+                adjusted = calculate_expression(
+                    f"({base_amount}) * (1 + ({rate}) / 100)"
+                )
+                formatted = (
+                    f"{int(adjusted):,}"
+                    if float(adjusted).is_integer()
+                    else f"{adjusted:,.2f}"
+                )
+                sections.append(f"\nIncluding {rate:g}% tax/GST: {formatted}")
+                trace.append(
+                    StepTrace(
+                        "step-2",
+                        "calculator.percentage",
+                        "success",
+                        "Applied the percentage to one uniquely identified source amount.",
+                    )
+                )
+                tool_name = "knowledge.search+calculator"
+            elif not monetary_amounts:
+                sections.append(
+                    "\nI could not identify a clearly labelled monetary amount, "
+                    "so I did not apply the percentage."
+                )
+                trace.append(
+                    StepTrace(
+                        "step-2",
+                        "calculator.percentage",
+                        "needs_clarification",
+                        "No unambiguous monetary amount was found in the retrieved passages.",
+                    )
+                )
+            else:
+                possible = ", ".join(
+                    f"{value:,.2f}".rstrip("0").rstrip(".")
+                    for value in sorted(monetary_amounts)
+                )
+                sections.append(
+                    "\nI found multiple possible base amounts ("
+                    + possible
+                    + "); I did not guess which one to use."
+                )
+                trace.append(
+                    StepTrace(
+                        "step-2",
+                        "calculator.percentage",
+                        "needs_clarification",
+                        "Multiple distinct monetary amounts were found.",
+                    )
+                )
+
         trace.append(
             StepTrace(
                 "verify",
@@ -205,7 +306,7 @@ class AtlasAgent:
         )
         return AgentResult(
             "\n".join(sections),
-            tool_name="knowledge.search",
+            tool_name=tool_name,
             sources=tuple(sources),
             plan=plan,
             trace=tuple(trace),

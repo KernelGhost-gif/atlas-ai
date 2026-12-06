@@ -403,3 +403,47 @@ def test_table_filter_handles_quoted_values_and_combines_with_grouping(
     assert "Food: 100" in result.answer
     assert "Travel: 300" in result.answer
     assert "1000" not in result.answer
+
+
+
+def test_knowledge_price_is_retrieved_then_tax_is_calculated_with_citation(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "workshop.md").write_text(
+        "The workshop fee is ₹2,500 per participant.",
+        encoding="utf-8",
+    )
+    knowledge = KnowledgeBase.from_directory(docs)
+    agent = AtlasAgent(lambda history: "model fallback", knowledge)
+
+    query = "Find the workshop fee in my notes and add 18% GST."
+    result = agent.respond(query, [{"role": "user", "content": query}])
+
+    assert result.tool_name == "knowledge.search+calculator"
+    assert "Including 18% tax/GST: 2,950" in result.answer
+    assert result.sources == ("workshop.md:1-1",)
+    assert result.trace[1].tool_name == "calculator.percentage"
+    assert result.trace[1].status == "success"
+
+
+def test_knowledge_price_calculation_refuses_multiple_base_amounts(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "workshop.md").write_text(
+        "Workshop fee is ₹2,500. Early bird price is ₹2,000.",
+        encoding="utf-8",
+    )
+    knowledge = KnowledgeBase.from_directory(docs)
+    agent = AtlasAgent(lambda history: "model fallback", knowledge)
+
+    query = "Find the workshop fee in my notes and add 18% GST."
+    result = agent.respond(query, [{"role": "user", "content": query}])
+
+    assert result.tool_name == "knowledge.search"
+    assert "multiple possible base amounts" in result.answer.lower()
+    assert result.trace[1].status == "needs_clarification"
+    assert "Including 18% tax/GST" not in result.answer
