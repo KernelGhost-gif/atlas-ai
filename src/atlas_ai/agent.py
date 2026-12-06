@@ -436,12 +436,17 @@ class AtlasAgent:
                     )
                 )
         elif block:
+            supported = block.language in {"python", "py", "json"}
             trace.append(
                 StepTrace(
                     "step-2",
                     "coding.validate",
-                    "passed",
-                    "The code block passed available syntax validation.",
+                    "passed" if supported else "not_available",
+                    (
+                        "The code block passed syntax validation."
+                        if supported
+                        else f"No syntax parser is configured for {block.language or 'this language'}."
+                    ),
                 )
             )
 

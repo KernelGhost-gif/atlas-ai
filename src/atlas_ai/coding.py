@@ -144,8 +144,15 @@ class CodeWorkspace:
         *,
         overwrite: bool = False,
     ) -> Path:
-        relative = Path(filename)
-        if relative.is_absolute() or not relative.name or ".." in relative.parts:
+        normalized = filename.replace("\\", "/")
+        relative = Path(normalized)
+        if (
+            relative.is_absolute()
+            or re.match(r"^[A-Za-z]:", normalized)
+            or not relative.name
+            or ".." in relative.parts
+            or "\\x00" in normalized
+        ):
             raise ValueError("The output path must be a safe relative path.")
         if relative.suffix.casefold() not in _ALLOWED_SUFFIXES:
             raise ValueError("The requested file extension is not supported.")
@@ -169,6 +176,8 @@ class CodeWorkspace:
             )
 
         temporary = destination.with_name(destination.name + ".atlas-tmp")
+        if temporary.is_symlink():
+            raise ValueError("The temporary output path must not be a symbolic link.")
         temporary.write_text(source, encoding="utf-8")
         temporary.replace(destination)
         return destination

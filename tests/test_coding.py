@@ -67,3 +67,10 @@ def test_workspace_writes_under_root_and_protects_existing_files(tmp_path: Path)
 
     with pytest.raises(ValueError):
         workspace.save("../outside.py", "print('unsafe')\n")
+
+
+def test_workspace_rejects_windows_style_traversal(tmp_path: Path) -> None:
+    workspace = CodeWorkspace(tmp_path)
+
+    with pytest.raises(ValueError):
+        workspace.save(r"..\\..\\outside.py", "print('unsafe')\\n")
