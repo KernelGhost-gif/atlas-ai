@@ -54,7 +54,9 @@ flowchart TD
 | Optimizer | AdamW, warm-up/cosine learning-rate schedule, gradient clipping |
 | Checkpoints | Model weights, model configuration, tokenizer merges, training step |
 | Conversation | Explicit system, user, assistant and end-of-turn tokens |
-| Inference | Autoregressive sampling with temperature and top-k filtering |
+| Inference | Autoregressive sampling with temperature, top-k, top-p and repetition control |
+| Tool routing | Deterministic calculator plus optional local document retrieval |
+| Retrieval | BM25 search over Markdown, TXT and RST files with file/line citations |
 | Runtime | CPU, CUDA and Apple MPS device selection |
 | Automation | CI tests, automatic bootstrap training, manual training and persistent checkpoint release |
 
@@ -108,7 +110,31 @@ python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas 
 
 The tokenizer is learned from a distributed sample across the training conversations, rather than only the first part of the file. Conversations are split into training and validation sets before tokenization, preventing the tail-only validation split from biasing the score. Training writes resumable checkpoints and a `training_metrics.jsonl` history. A decreasing validation loss shows that next-token prediction is improving; it does not, by itself, prove coherent conversation.
 
-### 4. Talk to Atlas
+### 4. Give Atlas tools and local knowledge
+
+Atlas can execute supported arithmetic exactly and retrieve relevant passages from documents you choose. These capabilities run as tools; they do not depend on the small language model generating a correct tool call.
+
+Build a local, offline knowledge index from your own Markdown, TXT or RST files:
+
+```bash
+atlas-index ./my-notes --output ./atlas-knowledge.json
+```
+
+Then start chat with the index enabled:
+
+```bash
+atlas-chat --checkpoint checkpoints/atlas --knowledge-index ./atlas-knowledge.json
+```
+
+Examples of tool-routed requests:
+
+- `What is (125 + 75) * 4?` → calculator evaluates the expression with safe arithmetic.
+- `How do plants use sunlight?` → knowledge search returns matching passages and their source line ranges when your indexed documents contain the answer.
+- Questions with no matching tool fall back to Atlas's language model.
+
+The calculator accepts numeric constants, parentheses, unary signs, and `+`, `-`, `*`, `/`, `//`, `%` and `**`. It uses Python's AST parser with an explicit arithmetic allow-list; it does not use `eval` or execute user code. The document index stays local and does not make network requests. Retrieval returns source excerpts rather than claiming unsupported facts.
+
+### 5. Talk to Atlas
 
 ```bash
 python -m atlas_ai.chat --checkpoint checkpoints/atlas
@@ -206,6 +232,9 @@ atlas-ai/
 │   ├── ci.yml
 │   └── train.yml
 ├── src/atlas_ai/
+│   ├── agent.py            # deterministic tool routing + model fallback
+│   ├── tools.py            # restricted arithmetic calculator
+│   ├── knowledge.py        # local BM25 retrieval + index CLI
 │   ├── tokenizer.py       # learned byte-level BPE
 │   ├── model.py           # Transformer and token generation
 │   ├── data.py            # conversation parsing and serialization
@@ -225,7 +254,7 @@ atlas-ai/
 - **PyTorch is the numerical foundation.** Tensor operations, automatic differentiation and optimized attention kernels are library primitives; the Transformer layers, initialization, objective, optimizer loop and tokenizer training are implemented in this repository.
 - **Data is not knowledge magically acquired.** Quality depends on data, training duration, model capacity and evaluation. UltraChat is a practical starting corpus, not a guarantee of factual accuracy.
 - **No canned conversational responses.** Tests use fixed inputs to verify the software; the chat runtime generates tokens from the trained model.
-- **Not yet a production assistant.** There is no web search, tool execution, retrieval system, safety evaluation suite or large-scale alignment pipeline.
+- **Not yet a production assistant.** There is no live web search, general code execution, autonomous multi-step tool planning, safety evaluation suite or large-scale alignment pipeline. Calculator and local retrieval tools are deliberately limited and deterministic.
 
 ## Roadmap
 
@@ -235,6 +264,8 @@ atlas-ai/
 - [x] Conversation format and terminal chat
 - [x] Training loop, validation loss and checkpoints
 - [x] GitHub Actions CI and manual training workflow
+- [x] Safe calculator tool with arithmetic evaluation
+- [x] Offline BM25 knowledge retrieval with source citations
 - [ ] Larger curated and independently evaluated training corpus
 - [x] Atomic checkpoints, optimizer/RNG state and exact-data resume
 - [x] Conversation-level validation split and training metrics

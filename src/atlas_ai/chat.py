@@ -1,4 +1,4 @@
-"""Load a trained checkpoint and have a conversation with Atlas."""
+"""Load a trained checkpoint and run the Atlas agent in a terminal."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ from pathlib import Path
 
 import torch
 
+from atlas_ai.agent import AtlasAgent
 from atlas_ai.data import DEFAULT_SYSTEM_PROMPT
+from atlas_ai.knowledge import KnowledgeBase
 from atlas_ai.model import AtlasModel, ModelConfig
 from atlas_ai.tokenizer import SPECIAL_TO_ID, SPECIAL_TOKENS, BPETokenizer
 from atlas_ai.train import select_device
@@ -110,6 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument("--repetition-penalty", type=float, default=1.1)
     parser.add_argument("--prompt", help="send one prompt and exit instead of opening chat")
+    parser.add_argument(
+        "--knowledge-index",
+        help="optional index built with atlas-index for grounded local document search",
+    )
     return parser
 
 
@@ -117,11 +123,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     model, tokenizer, device, step = load_checkpoint(args.checkpoint, args.device)
     print(f"Atlas loaded on {device} (training step {step}).")
-    history: list[dict[str, str]] = []
+    knowledge_base = (
+        KnowledgeBase.load(args.knowledge_index) if args.knowledge_index else None
+    )
 
-    if args.prompt:
-        history.append({"role": "user", "content": args.prompt})
-        answer = reply(
+    def generate(history: list[dict[str, str]]) -> str:
+        return reply(
             model,
             tokenizer,
             device,
@@ -132,10 +139,33 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.top_p,
             args.repetition_penalty,
         )
-        print(answer)
+
+    agent = AtlasAgent(generate, knowledge_base)
+    history: list[dict[str, str]] = []
+
+    def handle_prompt(text: str):
+        history.append({"role": "user", "content": text})
+        try:
+            result = agent.respond(text, history)
+        except Exception:
+            history.pop()
+            raise
+        history.append({"role": "assistant", "content": result.answer})
+        return result
+
+    if args.prompt:
+        result = handle_prompt(args.prompt)
+        if result.tool_name:
+            print(f"[tool: {result.tool_name}]")
+        print(result.answer)
         return
 
-    print("Atlas is ready. Type /reset to clear the conversation or /exit to quit.\n")
+    if knowledge_base is not None:
+        print(f"Loaded local knowledge index ({len(knowledge_base.chunks):,} chunks).")
+    print(
+        "Atlas is ready. Calculator and local knowledge search are enabled. "
+        "Type /reset to clear the conversation or /exit to quit.\n"
+    )
     while True:
         try:
             text = input("You: ").strip()
@@ -152,24 +182,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             print("Conversation cleared.\n")
             continue
 
-        history.append({"role": "user", "content": text})
-        try:
-            answer = reply(
-                model,
-                tokenizer,
-                device,
-                history,
-                args.max_new_tokens,
-                args.temperature,
-                args.top_k,
-                args.top_p,
-                args.repetition_penalty,
-            )
-        except Exception:
-            history.pop()
-            raise
-        history.append({"role": "assistant", "content": answer})
-        print(f"Atlas: {answer}\n")
+        result = handle_prompt(text)
+        label = f" [tool: {result.tool_name}]" if result.tool_name else ""
+        print(f"Atlas{label}: {result.answer}\n")
 
 
 if __name__ == "__main__":
