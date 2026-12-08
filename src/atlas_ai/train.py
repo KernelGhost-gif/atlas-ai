@@ -95,6 +95,99 @@ def encode_training_texts(
     return tokens, assistant_target_mask(tokens)
 
 
+def _assistant_window_offsets(
+    token_ids: list[int],
+    assistant_mask: torch.Tensor,
+    block_size: int,
+) -> list[int]:
+    """Choose windows whose targets start at assistant replies, not arbitrary text."""
+    if block_size < 2:
+        raise ValueError("block_size must be at least 2.")
+    if len(token_ids) <= block_size + 1:
+        return []
+
+    assistant_id = SPECIAL_TO_ID["<|assistant|>"]
+    end_of_turn_id = SPECIAL_TO_ID["<|eot|>"]
+    max_start = len(token_ids) - block_size - 1
+    context_budget = max(1, block_size // 2)
+    mask = assistant_mask.tolist()
+    starts: set[int] = set()
+
+    index = 0
+    while index < len(token_ids):
+        if token_ids[index] != assistant_id:
+            index += 1
+            continue
+
+        response_start = index + 1
+        response_end = response_start
+        while (
+            response_end < len(token_ids)
+            and token_ids[response_end] != end_of_turn_id
+        ):
+            response_end += 1
+        if response_end >= len(token_ids):
+            break
+
+        for target_position in range(
+            response_start,
+            response_end + 1,
+            block_size,
+        ):
+            window_start = min(
+                max(0, target_position - context_budget),
+                max_start,
+            )
+            if not (window_start < target_position <= window_start + block_size):
+                continue
+            target_slice = mask[
+                window_start + 1 : window_start + block_size + 1
+            ]
+            if any(target_slice):
+                starts.add(window_start)
+
+        index = response_end + 1
+
+    return sorted(starts)
+
+
+def encode_training_corpus(
+    texts: list[str],
+    tokenizer: BPETokenizer,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode each conversation separately and build response-aligned windows."""
+    token_parts: list[torch.Tensor] = []
+    mask_parts: list[torch.Tensor] = []
+    window_starts: list[int] = []
+    offset = 0
+
+    for text in texts:
+        token_ids = tokenizer.encode(text)
+        if not token_ids:
+            continue
+        tokens = torch.tensor(token_ids, dtype=torch.long)
+        assistant_mask = assistant_target_mask(tokens)
+        local_starts = _assistant_window_offsets(
+            token_ids,
+            assistant_mask,
+            block_size,
+        )
+        token_parts.append(tokens)
+        mask_parts.append(assistant_mask)
+        window_starts.extend(offset + start for start in local_starts)
+        offset += len(token_ids)
+
+    if not token_parts:
+        raise ValueError("No tokens were produced by the training corpus.")
+
+    return (
+        torch.cat(token_parts),
+        torch.cat(mask_parts),
+        torch.tensor(window_starts, dtype=torch.long),
+    )
+
+
 def fingerprint_texts(texts: list[str]) -> str:
     digest = hashlib.sha256()
     for text in texts:
@@ -117,7 +210,7 @@ def save_checkpoint(
     output.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "format_version": 1,
-        "loss_mode": "assistant_only_v1",
+        "loss_mode": "assistant_context_windows_v2",
         "model_config": model.config.__dict__,
         "model_state": model.state_dict(),
         "tokenizer": tokenizer.to_dict(),
@@ -172,6 +265,7 @@ def train(args: argparse.Namespace) -> Path:
     )
 
     resume_payload: dict[str, Any] | None = None
+    legacy_resume = False
     if args.resume_from:
         resume_dir = Path(args.resume_from)
         checkpoint_path = resume_dir / "atlas.pt"
@@ -184,11 +278,15 @@ def train(args: argparse.Namespace) -> Path:
         )
         if resume_payload.get("format_version") != 1:
             raise ValueError("Unsupported resume checkpoint format.")
-        if resume_payload.get("loss_mode") != "assistant_only_v1":
+        previous_loss_mode = resume_payload.get("loss_mode")
+        if previous_loss_mode not in {
+            "assistant_only_v1",
+            "assistant_context_windows_v2",
+        }:
             raise ValueError(
-                "This checkpoint uses a different training objective. "
-                "Start a fresh assistant-only training run."
+                "This checkpoint uses an unsupported training objective."
             )
+        legacy_resume = previous_loss_mode == "assistant_only_v1"
         if resume_payload.get("dataset_fingerprint") != dataset_fingerprint:
             raise ValueError(
                 "The resume checkpoint was trained on different data. "
@@ -207,14 +305,28 @@ def train(args: argparse.Namespace) -> Path:
         )
     print(f"Tokenizer vocabulary: {tokenizer.vocab_size:,} tokens.")
 
-    train_data, train_assistant_mask = encode_training_texts(train_texts, tokenizer)
-    val_data, val_assistant_mask = encode_training_texts(val_texts, tokenizer)
+    train_data, train_assistant_mask, train_windows = encode_training_corpus(
+        train_texts,
+        tokenizer,
+        args.block_size,
+    )
+    val_data, val_assistant_mask, val_windows = encode_training_corpus(
+        val_texts,
+        tokenizer,
+        args.block_size,
+    )
     if args.max_tokens:
         train_data = train_data[: args.max_tokens]
         train_assistant_mask = train_assistant_mask[: args.max_tokens]
+        train_windows = train_windows[
+            train_windows + args.block_size + 1 <= len(train_data)
+        ]
         validation_limit = max(args.block_size + 2, args.max_tokens // 50)
         val_data = val_data[:validation_limit]
         val_assistant_mask = val_assistant_mask[:validation_limit]
+        val_windows = val_windows[
+            val_windows + args.block_size + 1 <= len(val_data)
+        ]
     if len(train_data) <= args.block_size + 1:
         raise ValueError("The training corpus is too small for this block size.")
     if len(val_data) <= args.block_size + 1:
@@ -225,9 +337,15 @@ def train(args: argparse.Namespace) -> Path:
     val_supervised = int(val_assistant_mask.sum().item())
     if train_supervised == 0 or val_supervised == 0:
         raise ValueError("Both splits must contain assistant response tokens.")
+    if train_windows.numel() == 0 or val_windows.numel() == 0:
+        raise ValueError(
+            "Both splits need at least one assistant response window. "
+            "Add longer conversations or reduce block size."
+        )
     print(
         f"Encoded tokens: {len(train_data):,} train / {len(val_data):,} validation; "
-        f"assistant targets: {train_supervised:,} train / {val_supervised:,} validation."
+        f"assistant targets: {train_supervised:,} train / {val_supervised:,} validation; "
+        f"response windows: {train_windows.numel():,} train / {val_windows.numel():,} validation."
     )
 
     config = ModelConfig(
@@ -261,6 +379,9 @@ def train(args: argparse.Namespace) -> Path:
         optimizer.load_state_dict(resume_payload["optimizer_state"])
         start_step = int(resume_payload.get("step", 0))
         best_val_loss = float(resume_payload.get("best_val_loss", float("inf")))
+        if legacy_resume:
+            # Old random-slice metrics are not comparable with response-aligned windows.
+            best_val_loss = float("inf")
         _restore_rng_state(resume_payload)
         if start_step >= args.steps:
             raise ValueError(
@@ -277,36 +398,40 @@ def train(args: argparse.Namespace) -> Path:
     def get_batch(
         source: torch.Tensor,
         assistant_mask: torch.Tensor,
+        valid_starts: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        max_start = len(source) - args.block_size - 1
-        for _ in range(32):
-            starts = torch.randint(max_start + 1, (args.batch_size,))
-            x = torch.stack(
-                [source[int(start) : int(start) + args.block_size] for start in starts]
-            )
-            y = torch.stack(
-                [
-                    source[int(start) + 1 : int(start) + args.block_size + 1]
-                    for start in starts
-                ]
-            )
-            target_mask = torch.stack(
-                [
-                    assistant_mask[int(start) + 1 : int(start) + args.block_size + 1]
-                    for start in starts
-                ]
-            )
-            if target_mask.any():
-                y = y.masked_fill(~target_mask, -100)
-                return x.to(device), y.to(device)
-        raise RuntimeError("Could not sample a batch containing assistant response tokens.")
+        if valid_starts.numel() == 0:
+            raise RuntimeError("No assistant-aligned windows are available.")
+        selected = valid_starts[
+            torch.randint(valid_starts.numel(), (args.batch_size,))
+        ]
+        starts = selected.tolist()
+        x = torch.stack(
+            [source[start : start + args.block_size] for start in starts]
+        )
+        y = torch.stack(
+            [
+                source[start + 1 : start + args.block_size + 1]
+                for start in starts
+            ]
+        )
+        target_mask = torch.stack(
+            [
+                assistant_mask[start + 1 : start + args.block_size + 1]
+                for start in starts
+            ]
+        )
+        if not target_mask.any():
+            raise RuntimeError("A sampled response-aligned window has no assistant targets.")
+        y = y.masked_fill(~target_mask, -100)
+        return x.to(device), y.to(device)
 
     def estimate_loss() -> float:
         model.eval()
         values: list[float] = []
         with torch.inference_mode():
             for _ in range(args.eval_steps):
-                xb, yb = get_batch(val_data, val_assistant_mask)
+                xb, yb = get_batch(val_data, val_assistant_mask, val_windows)
                 _, loss = model(xb, yb)
                 assert loss is not None
                 values.append(float(loss.item()))
@@ -316,6 +441,18 @@ def train(args: argparse.Namespace) -> Path:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "training_metrics.jsonl"
+    if legacy_resume:
+        # Preserve a recoverable best checkpoint; the first v2 validation replaces it.
+        save_checkpoint(
+            output / "best",
+            model,
+            tokenizer,
+            start_step,
+            optimizer,
+            dataset_fingerprint,
+            float("inf"),
+            args,
+        )
     recent_losses: deque[float] = deque(maxlen=100)
     warmup_steps = max(1, min(args.steps // 20, 1000))
 
@@ -331,7 +468,7 @@ def train(args: argparse.Namespace) -> Path:
         for group in optimizer.param_groups:
             group["lr"] = learning_rate
 
-        xb, yb = get_batch(train_data, train_assistant_mask)
+        xb, yb = get_batch(train_data, train_assistant_mask, train_windows)
         _, loss = model(xb, yb)
         assert loss is not None
         optimizer.zero_grad(set_to_none=True)
@@ -353,7 +490,7 @@ def train(args: argparse.Namespace) -> Path:
                 "train_loss": train_loss,
                 "validation_loss": validation_loss,
                 "learning_rate": learning_rate,
-                "loss_mode": "assistant_only_v1",
+                "loss_mode": "assistant_context_windows_v2",
                 "train_assistant_token_fraction": train_supervised / len(train_data),
                 "validation_assistant_token_fraction": val_supervised / len(val_data),
             }

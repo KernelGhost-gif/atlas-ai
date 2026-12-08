@@ -5,7 +5,14 @@ import torch
 from atlas_ai.chat import load_checkpoint, reply
 from atlas_ai.data import serialize_conversation
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
-from atlas_ai.train import assistant_target_mask, build_parser, split_texts, train
+from atlas_ai.train import (
+    _assistant_window_offsets,
+    assistant_target_mask,
+    build_parser,
+    encode_training_corpus,
+    split_texts,
+    train,
+)
 
 
 def _write_tiny_corpus(path) -> None:
@@ -84,6 +91,71 @@ def test_assistant_target_mask_excludes_prompts_and_role_markers() -> None:
     assert mask[eot_index]
 
 
+
+
+def test_training_windows_anchor_on_assistant_replies_and_stay_in_conversation() -> None:
+    texts = [
+        serialize_conversation(
+            [
+                {"role": "user", "content": "What is two plus two?"},
+                {
+                    "role": "assistant",
+                    "content": "Two plus two is four. " * 30,
+                },
+            ]
+        ),
+        serialize_conversation(
+            [
+                {"role": "user", "content": "Name a planet."},
+                {"role": "assistant", "content": "Mars."},
+            ]
+        ),
+    ]
+    tokenizer = BPETokenizer().fit(texts, vocab_size=320, min_frequency=1)
+    tokens, mask, starts = encode_training_corpus(texts, tokenizer, block_size=32)
+
+    assert starts.numel() >= 3
+    for raw_start in starts.tolist():
+        start = int(raw_start)
+        target_mask = mask[start + 1 : start + 33]
+        assert target_mask.any()
+        assert start + 33 <= len(tokens)
+
+    first_text_tokens = len(tokenizer.encode(texts[0]))
+    second_text_tokens = len(tokenizer.encode(texts[1]))
+    first_window = tokens[int(starts[0]) : int(starts[0]) + 32]
+    assert SPECIAL_TO_ID["<|user|>"] in first_window.tolist()
+    assert SPECIAL_TO_ID["<|assistant|>"] in first_window.tolist()
+    first_starts = [start for start in starts.tolist() if start < first_text_tokens]
+    second_starts = [start for start in starts.tolist() if start >= first_text_tokens]
+
+    assert first_starts
+    assert second_starts
+    assert all(start + 33 <= first_text_tokens for start in first_starts)
+    assert all(
+        start + 33 <= first_text_tokens + second_text_tokens
+        for start in second_starts
+    )
+
+
+def test_response_window_offsets_cover_long_answers_without_mid_answer_start_only() -> None:
+    text = serialize_conversation(
+        [
+            {"role": "user", "content": "Explain photosynthesis."},
+            {"role": "assistant", "content": "Plants use light. " * 80},
+        ]
+    )
+    tokenizer = BPETokenizer().fit([text], vocab_size=320, min_frequency=1)
+    token_ids = tokenizer.encode(text)
+    mask = assistant_target_mask(torch.tensor(token_ids, dtype=torch.long))
+
+    starts = _assistant_window_offsets(token_ids, mask, block_size=32)
+
+    assert len(starts) >= 3
+    assert starts == sorted(set(starts))
+    assert all(start + 33 <= len(token_ids) for start in starts)
+
+
 def test_split_texts_is_deterministic_and_disjoint() -> None:
     texts = [f"conversation {index}" for index in range(20)]
     train_a, val_a = split_texts(texts, 0.2, 42)
@@ -118,7 +190,7 @@ def test_tiny_training_run_saves_loadable_checkpoint(tmp_path) -> None:
         map_location="cpu",
         weights_only=False,
     )
-    assert payload["loss_mode"] == "assistant_only_v1"
+    assert payload["loss_mode"] == "assistant_context_windows_v2"
     assert model.config.vocab_size == tokenizer.vocab_size
     assert isinstance(answer, str)
     assert (checkpoint_dir / "atlas.pt").is_file()
@@ -179,3 +251,39 @@ def test_resume_rejects_a_different_dataset(tmp_path) -> None:
         assert "different data" in str(error)
     else:
         raise AssertionError("Resume should reject a changed dataset.")
+
+
+def test_legacy_checkpoint_can_resume_into_response_aligned_training(tmp_path) -> None:
+    data_path = tmp_path / "tiny.jsonl"
+    _write_tiny_corpus(data_path)
+    original_dir = tmp_path / "original"
+    seed_dir = tmp_path / "seed"
+    resumed_dir = tmp_path / "resumed"
+
+    train(_tiny_args(data_path, original_dir, 2))
+    seed_dir.mkdir()
+    payload = torch.load(
+        original_dir / "atlas.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    payload["loss_mode"] = "assistant_only_v1"
+    torch.save(payload, seed_dir / "atlas.pt")
+
+    train(
+        _tiny_args(
+            data_path,
+            resumed_dir,
+            3,
+            ["--resume-from", str(seed_dir)],
+        )
+    )
+
+    checkpoint = torch.load(
+        resumed_dir / "atlas.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert checkpoint["step"] == 3
+    assert checkpoint["loss_mode"] == "assistant_context_windows_v2"
+    assert (resumed_dir / "best" / "atlas.pt").is_file()
