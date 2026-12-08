@@ -11,7 +11,7 @@ on:
       steps:
         description: Number of optimizer updates
         required: true
-        default: "50000"
+        default: "75000"
         type: string
       width:
         description: Transformer embedding width
@@ -99,16 +99,82 @@ jobs:
           print(f"Validated {count:,} complete conversations.")
           PY
 
+      - name: Download and verify published best checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATLAS_WIDTH: ${{ inputs.width || '192' }}
+          ATLAS_LAYERS: ${{ inputs.layers || '6' }}
+          ATLAS_STEPS: ${{ inputs.steps || '75000' }}
+        run: |
+          mkdir -p artifacts/seed
+          gh release download atlas-bootstrap --pattern atlas-best.pt --dir artifacts/seed
+          mv artifacts/seed/atlas-best.pt artifacts/seed/atlas.pt
+          python - <<'PY'
+          import os
+          import torch
+
+          from atlas_ai.data import load_training_texts
+          from atlas_ai.train import fingerprint_texts
+
+          checkpoint = torch.load(
+              "artifacts/seed/atlas.pt",
+              map_location="cpu",
+              weights_only=False,
+          )
+          if checkpoint.get("loss_mode") not in {
+              "assistant_only_v1",
+              "assistant_context_windows_v2",
+          }:
+              raise SystemExit("The published checkpoint has an unsupported training objective.")
+          if "optimizer_state" not in checkpoint:
+              raise SystemExit("The published checkpoint cannot be resumed.")
+
+          config = checkpoint["model_config"]
+          expected = {
+              "block_size": 192,
+              "n_embd": int(os.environ["ATLAS_WIDTH"]),
+              "n_layer": int(os.environ["ATLAS_LAYERS"]),
+              "n_head": 4,
+          }
+          mismatches = {
+              key: (config.get(key), value)
+              for key, value in expected.items()
+              if config.get(key) != value
+          }
+          if mismatches:
+              raise SystemExit(f"Resume architecture mismatch: {mismatches}")
+
+          texts = load_training_texts("data/ultrachat.jsonl")
+          fingerprint = fingerprint_texts(texts)
+          if checkpoint.get("dataset_fingerprint") != fingerprint:
+              raise SystemExit(
+                  "The streamed corpus differs from the checkpoint's training data; "
+                  "refusing an invalid resume."
+              )
+
+          start_step = int(checkpoint["step"])
+          target_steps = int(os.environ["ATLAS_STEPS"])
+          if start_step >= target_steps:
+              raise SystemExit(
+                  f"Published checkpoint is already at step {start_step}; "
+                  f"requested target is {target_steps}."
+              )
+          print(
+              f"Verified resumable checkpoint at step {start_step:,}; "
+              f"continuing to {target_steps:,} with the same corpus and architecture."
+          )
+          PY
+
       - name: Train Atlas with expanded capacity
         run: |
-          python -m atlas_ai.train --data data/ultrachat.jsonl --output artifacts/atlas --steps "${{ inputs.steps || '50000' }}" --vocab-size 1024 --block-size 192 --n-embd "${{ inputs.width || '192' }}" --n-layer "${{ inputs.layers || '6' }}" --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000 --eval-every 1000 --eval-steps 10 --save-every 2000 --seed 1337 --cpu-threads 2 --device cpu
+          python -m atlas_ai.train --data data/ultrachat.jsonl --output artifacts/atlas --steps "${{ inputs.steps || '75000' }}" --resume-from artifacts/seed --vocab-size 1024 --block-size 192 --n-embd "${{ inputs.width || '192' }}" --n-layer "${{ inputs.layers || '6' }}" --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000 --eval-every 1000 --eval-steps 10 --save-every 2000 --seed 1337 --cpu-threads 2 --device cpu
 
       - name: Evaluate generated responses
         run: |
           python - <<'PY'
           from atlas_ai.chat import load_checkpoint, reply
 
-          model, tokenizer, device, step = load_checkpoint("artifacts/atlas", "cpu")
+          model, tokenizer, device, step = load_checkpoint("artifacts/atlas/best", "cpu")
           prompts = [
               "Hello. Introduce yourself.",
               "What is 2 + 2? Explain briefly.",
@@ -132,7 +198,7 @@ jobs:
 
       - name: Validate checkpoint and summarize training
         env:
-          ATLAS_EXPECTED_STEPS: ${{ inputs.steps || '50000' }}
+          ATLAS_EXPECTED_STEPS: ${{ inputs.steps || '75000' }}
         run: |
           python - <<'PY'
           import json

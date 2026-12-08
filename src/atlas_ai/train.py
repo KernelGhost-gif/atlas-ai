@@ -441,8 +441,18 @@ def train(args: argparse.Namespace) -> Path:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "training_metrics.jsonl"
-    if legacy_resume:
-        # Preserve a recoverable best checkpoint; the first v2 validation replaces it.
+    if legacy_resume and metrics_path.exists():
+        legacy_metrics = output / "training_metrics_assistant_only_v1.jsonl"
+        suffix = 1
+        while legacy_metrics.exists():
+            legacy_metrics = output / (
+                f"training_metrics_assistant_only_v1_{suffix}.jsonl"
+            )
+            suffix += 1
+        metrics_path.replace(legacy_metrics)
+
+    best_checkpoint_path = output / "best" / "atlas.pt"
+    if resume_payload is not None and not best_checkpoint_path.is_file():
         save_checkpoint(
             output / "best",
             model,
@@ -450,8 +460,27 @@ def train(args: argparse.Namespace) -> Path:
             start_step,
             optimizer,
             dataset_fingerprint,
-            float("inf"),
+            best_val_loss,
             args,
+        )
+
+    if (
+        resume_payload is not None
+        and not legacy_resume
+        and not metrics_path.exists()
+        and math.isfinite(best_val_loss)
+    ):
+        baseline = {
+            "step": start_step,
+            "train_loss": best_val_loss,
+            "validation_loss": best_val_loss,
+            "learning_rate": 0.0,
+            "loss_mode": "assistant_context_windows_v2",
+            "resumed_baseline": True,
+        }
+        metrics_path.write_text(
+            json.dumps(baseline) + "\n",
+            encoding="utf-8",
         )
     recent_losses: deque[float] = deque(maxlen=100)
     warmup_steps = max(1, min(args.steps // 20, 1000))
