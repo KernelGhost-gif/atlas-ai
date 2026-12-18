@@ -43,30 +43,48 @@ jobs:
           MKL_NUM_THREADS: "2"
         run: pytest -q
 
+  detect_model_changes:
+    name: Detect model and training code changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      needs_bootstrap: ${{ steps.detect.outputs.needs_bootstrap }}
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare the pushed commit range
+        id: detect
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$BEFORE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            changed_files="$(git ls-tree -r --name-only "$AFTER_SHA")"
+          else
+            changed_files="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA")"
+          fi
+
+          printf 'Changed paths:\n%s\n' "$changed_files"
+          if grep -Eq '^src/atlas_ai/(model|tokenizer|data|train)\.py$' <<< "$changed_files"; then
+            echo "needs_bootstrap=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_bootstrap=false" >> "$GITHUB_OUTPUT"
+          fi
+
   bootstrap-train:
     name: Bootstrap a first conversational checkpoint
-    needs: test
+    needs: [test, detect_model_changes]
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
-      (
-        contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/model.py') ||
-        contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/tokenizer.py') ||
-        contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/data.py') ||
-        contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/train.py') ||
-        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/model.py') ||
-        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/tokenizer.py') ||
-        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/data.py') ||
-        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/train.py') ||
-        contains(toJSON(github.event.head_commit.modified), 'src/atlas_ai/model.py') ||
-        contains(toJSON(github.event.head_commit.modified), 'src/atlas_ai/tokenizer.py') ||
-        contains(toJSON(github.event.head_commit.modified), 'src/atlas_ai/data.py') ||
-        contains(toJSON(github.event.head_commit.modified), 'src/atlas_ai/train.py') ||
-        contains(toJSON(github.event.head_commit.added), 'src/atlas_ai/model.py') ||
-        contains(toJSON(github.event.head_commit.added), 'src/atlas_ai/tokenizer.py') ||
-        contains(toJSON(github.event.head_commit.added), 'src/atlas_ai/data.py') ||
-        contains(toJSON(github.event.head_commit.added), 'src/atlas_ai/train.py')
-      )
+      needs.test.result == 'success' &&
+      needs.detect_model_changes.outputs.needs_bootstrap == 'true'
+    concurrency:
+      group: atlas-training
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
