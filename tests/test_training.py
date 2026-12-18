@@ -197,7 +197,7 @@ def test_tiny_training_run_saves_loadable_checkpoint(tmp_path) -> None:
         map_location="cpu",
         weights_only=False,
     )
-    assert payload["loss_mode"] == "assistant_context_windows_v2"
+    assert payload["loss_mode"] == "assistant_context_windows_v3"
     assert model.config.vocab_size == tokenizer.vocab_size
     assert isinstance(answer, str)
     assert (checkpoint_dir / "atlas.pt").is_file()
@@ -292,9 +292,60 @@ def test_legacy_checkpoint_can_resume_into_response_aligned_training(tmp_path) -
         weights_only=False,
     )
     assert checkpoint["step"] == 3
-    assert checkpoint["loss_mode"] == "assistant_context_windows_v2"
+    assert checkpoint["loss_mode"] == "assistant_context_windows_v3"
     assert (resumed_dir / "best" / "atlas.pt").is_file()
 
+
+
+
+def test_v2_checkpoint_resumes_with_new_gap_free_objective(tmp_path) -> None:
+    data_path = tmp_path / "tiny.jsonl"
+    _write_tiny_corpus(data_path)
+    checkpoint_dir = tmp_path / "checkpoint"
+
+    train(_tiny_args(data_path, checkpoint_dir, 2))
+    checkpoint_path = checkpoint_dir / "atlas.pt"
+    payload = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=False,
+    )
+    payload["loss_mode"] = "assistant_context_windows_v2"
+    payload["best_val_loss"] = 0.0
+    torch.save(payload, checkpoint_path)
+
+    train(
+        _tiny_args(
+            data_path,
+            checkpoint_dir,
+            3,
+            ["--resume-from", str(checkpoint_dir)],
+        )
+    )
+
+    resumed = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=False,
+    )
+    metrics = [
+        json.loads(line)
+        for line in (checkpoint_dir / "training_metrics.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        if line.strip()
+    ]
+
+    assert resumed["loss_mode"] == "assistant_context_windows_v3"
+    assert resumed["best_val_loss"] > 0.0
+    assert metrics
+    assert all(
+        item["loss_mode"] == "assistant_context_windows_v3"
+        for item in metrics
+    )
+    assert (
+        checkpoint_dir / "training_metrics_assistant_context_windows_v2.jsonl"
+    ).is_file()
 
 def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path) -> None:
     text_path = tmp_path / "notes.txt"
