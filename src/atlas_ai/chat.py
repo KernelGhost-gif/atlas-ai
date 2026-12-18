@@ -75,6 +75,33 @@ def make_prompt(history: list[dict[str, str]]) -> str:
     return "".join(parts)
 
 
+def _truncate_user_tokens(
+    token_ids: list[int],
+    token_budget: int,
+    tokenizer: BPETokenizer,
+) -> str:
+    """Keep both the opening instruction and final question when context is tight."""
+    if len(token_ids) <= token_budget:
+        return tokenizer.decode(token_ids)
+    if token_budget <= 0:
+        return ""
+
+    marker = "\n[... earlier content omitted ...]\n"
+    marker_tokens = tokenizer.encode(marker)
+    content_budget = token_budget - len(marker_tokens)
+    if content_budget < 2:
+        return tokenizer.decode(token_ids[-token_budget:])
+
+    head_budget = max(1, content_budget // 3)
+    tail_budget = content_budget - head_budget
+    if tail_budget < 1:
+        return tokenizer.decode(token_ids[-token_budget:])
+
+    beginning = tokenizer.decode(token_ids[:head_budget])
+    ending = tokenizer.decode(token_ids[-tail_budget:])
+    return beginning + marker + ending
+
+
 def _fit_prompt_history(
     history: list[dict[str, str]],
     tokenizer: BPETokenizer,
@@ -139,14 +166,22 @@ def _fit_prompt_history(
                 "content": tokenizer.decode(system_tokens[:system_budget]),
             }
         ]
-    conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
+    conversation[-1]["content"] = _truncate_user_tokens(
+        user_tokens,
+        user_budget,
+        tokenizer,
+    )
 
     prompt_ids = encode_current()
-    # Token boundaries can shift around the framing newlines; shave the user text
-    # until the encoded prompt fits exactly rather than slicing off its end.
+    # Re-encoding the omission marker can change token boundaries. Reduce the
+    # user budget until the complete framed prompt fits without slicing its end.
     while len(prompt_ids) > block_size and user_budget > 1:
         user_budget -= 1
-        conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
+        conversation[-1]["content"] = _truncate_user_tokens(
+            user_tokens,
+            user_budget,
+            tokenizer,
+        )
         prompt_ids = encode_current()
 
     while len(prompt_ids) > block_size and system_budget > 1:
