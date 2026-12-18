@@ -171,6 +171,18 @@ def encode_training_corpus(
             continue
         tokens = torch.tensor(token_ids, dtype=torch.long)
         assistant_mask = assistant_target_mask(tokens)
+        if len(token_ids) <= block_size + 1:
+            padding_count = block_size + 2 - len(token_ids)
+            token_ids.extend(
+                [SPECIAL_TO_ID["<|pad|>"]] * padding_count
+            )
+            tokens = torch.tensor(token_ids, dtype=torch.long)
+            assistant_mask = torch.cat(
+                (
+                    assistant_mask,
+                    torch.zeros(padding_count, dtype=torch.bool),
+                )
+            )
         local_starts = _assistant_window_offsets(
             token_ids,
             assistant_mask,
