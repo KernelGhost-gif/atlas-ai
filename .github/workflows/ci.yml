@@ -159,31 +159,52 @@ jobs:
             --cpu-threads 2 \
             --device cpu
 
-      - name: Evaluate generated responses
+      - name: Evaluate the latest checkpoint
+        run: |
+          python -m atlas_ai.evaluate \
+            --checkpoint artifacts/atlas \
+            --output artifacts/atlas/evaluation-latest.json \
+            --max-new-tokens 48 \
+            --minimum-passes 3
+
+      - name: Evaluate the best-validation checkpoint
+        run: |
+          python -m atlas_ai.evaluate \
+            --checkpoint artifacts/atlas/best \
+            --output artifacts/atlas/evaluation-best.json \
+            --max-new-tokens 48 \
+            --minimum-passes 3
+
+      - name: Decide whether candidate can replace bootstrap checkpoint
+        id: quality-gate
         run: |
           python - <<'PY'
-          from atlas_ai.chat import load_checkpoint, reply
+          import json
+          import os
+          from pathlib import Path
 
-          model, tokenizer, device, step = load_checkpoint("artifacts/atlas", "cpu")
-          prompts = [
-              "Hello. Introduce yourself.",
-              "What is 2 + 2? Explain briefly.",
-              "Why do plants need sunlight?",
-              "Explain the difference between weather and climate.",
+          latest = json.loads(
+              Path("artifacts/atlas/evaluation-latest.json").read_text(encoding="utf-8")
+          )
+          best = json.loads(
+              Path("artifacts/atlas/evaluation-best.json").read_text(encoding="utf-8")
+          )
+          eligible = bool(
+              latest["promotion_eligible"] and best["promotion_eligible"]
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"promote={'true' if eligible else 'false'}\n")
+          summary = [
+              "## Bootstrap capability gate",
+              "",
+              f"- Latest checkpoint: **{latest['passed']}/{latest['total']}**",
+              f"- Best checkpoint: **{best['passed']}/{best['total']}**",
+              f"- Promotion: **{'eligible' if eligible else 'withheld'}**",
+              "",
           ]
-          print(f"Evaluating checkpoint at step {step:,}.")
-          for prompt in prompts:
-              answer = reply(
-                  model, tokenizer, device,
-                  [{"role": "user", "content": prompt}],
-                  max_new_tokens=64,
-                  temperature=0.7,
-              )
-              print()
-              print(f"USER: {prompt}")
-              print(f"ATLAS: {answer}")
-              if not answer.strip():
-                  raise SystemExit(f"Empty response for prompt: {prompt}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("\n".join(summary))
+          print("\n".join(summary))
           PY
 
       - name: Upload first trained checkpoint
@@ -195,6 +216,7 @@ jobs:
           retention-days: 90
 
       - name: Publish persistent bootstrap checkpoint
+        if: steps.quality-gate.outputs.promote == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -208,3 +230,8 @@ jobs:
               --title "Atlas bootstrap checkpoint" \
               --notes "Atlas trained from random initialization. Download atlas.pt (latest), atlas-best.pt (best validation checkpoint), and tokenizer.json. To run latest: python -m atlas_ai.chat --checkpoint ./atlas"
           fi
+
+      - name: Preserve previous bootstrap when capability checks fail
+        if: steps.quality-gate.outputs.promote != 'true'
+        run: |
+          echo "Candidate artifacts were retained, but both latest and best checkpoints must pass at least 3 of 5 capability checks before atlas-bootstrap is replaced." >> "$GITHUB_STEP_SUMMARY"
