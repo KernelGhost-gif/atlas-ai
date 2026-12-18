@@ -3,7 +3,7 @@ import json
 import torch
 
 from atlas_ai.chat import load_checkpoint, reply
-from atlas_ai.data import serialize_conversation
+from atlas_ai.data import load_training_texts, serialize_conversation
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 from atlas_ai.train import (
     _assistant_window_offsets,
@@ -294,3 +294,36 @@ def test_legacy_checkpoint_can_resume_into_response_aligned_training(tmp_path) -
     assert checkpoint["step"] == 3
     assert checkpoint["loss_mode"] == "assistant_context_windows_v2"
     assert (resumed_dir / "best" / "atlas.pt").is_file()
+
+
+def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path) -> None:
+    text_path = tmp_path / "notes.txt"
+    text_path.write_text(
+        "Plants need light for photosynthesis.\n"
+        "Water and carbon dioxide are raw materials.\n",
+        encoding="utf-8",
+    )
+    plain_texts = load_training_texts(text_path)
+
+    jsonl_path = tmp_path / "notes.jsonl"
+    jsonl_path.write_text(
+        json.dumps({"text": "Chlorophyll absorbs light energy."}) + "\n"
+        + json.dumps("Leaves exchange gases through stomata.") + "\n",
+        encoding="utf-8",
+    )
+    jsonl_texts = load_training_texts(jsonl_path)
+    texts = plain_texts + jsonl_texts
+
+    assert len(texts) == 4
+    for text in texts:
+        token_ids = BPETokenizer().encode(text)
+        mask = assistant_target_mask(torch.tensor(token_ids, dtype=torch.long))
+        assert mask.any()
+
+    tokenizer = BPETokenizer().fit(texts, vocab_size=320, min_frequency=1)
+    tokens, mask, starts = encode_training_corpus(texts, tokenizer, block_size=192)
+
+    assert starts.numel() == 4
+    assert len(tokens) >= 4 * 194
+    for start in starts.tolist():
+        assert mask[start + 1 : start + 193].any()

@@ -53,9 +53,11 @@ jobs:
         contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/model.py') ||
         contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/tokenizer.py') ||
         contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/data.py') ||
+        contains(toJSON(github.event.commits.*.modified), 'src/atlas_ai/train.py') ||
         contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/model.py') ||
         contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/tokenizer.py') ||
-        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/data.py')
+        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/data.py') ||
+        contains(toJSON(github.event.commits.*.added), 'src/atlas_ai/train.py')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 360
