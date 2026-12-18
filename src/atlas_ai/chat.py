@@ -80,7 +80,7 @@ def _truncate_user_tokens(
     token_budget: int,
     tokenizer: BPETokenizer,
 ) -> str:
-    """Keep both message edges without cutting a word in half."""
+    """Keep both message edges using complete words and exact token budgets."""
     full_text = tokenizer.decode(token_ids)
     if len(token_ids) <= token_budget:
         return full_text
@@ -88,32 +88,40 @@ def _truncate_user_tokens(
         return ""
 
     marker = "\n[... earlier content omitted ...]\n"
-    marker_tokens = tokenizer.encode(marker)
-    content_budget = token_budget - len(marker_tokens)
+    content_budget = token_budget - len(tokenizer.encode(marker))
     if content_budget < 2:
         return tokenizer.decode(token_ids[-token_budget:])
 
-    chars_per_token = len(full_text) / max(1, len(token_ids))
-    content_chars = max(2, int(content_budget * chars_per_token))
-    head_chars = max(1, content_chars // 4)
-    tail_chars = max(1, content_chars - head_chars)
-
-    head = full_text[:head_chars]
-    if len(head) < len(full_text) and not full_text[len(head)].isspace():
-        boundary = head.rfind(" ")
-        if boundary > 0:
-            head = head[:boundary]
-
-    tail_start = max(0, len(full_text) - tail_chars)
-    tail = full_text[tail_start:]
-    if tail_start > 0 and not full_text[tail_start - 1].isspace():
-        boundary = full_text.find(" ", tail_start)
-        if boundary >= 0:
-            tail = full_text[boundary + 1 :]
-
-    if not head.strip() or not tail.strip():
+    words = full_text.split()
+    if len(words) < 2:
         return tokenizer.decode(token_ids[-token_budget:])
-    return head.rstrip() + marker + tail.lstrip()
+
+    head_budget = max(1, content_budget // 4)
+    if words:
+        head_budget = max(
+            head_budget,
+            min(len(tokenizer.encode(words[0])), content_budget - 1),
+        )
+    tail_budget = max(1, content_budget - head_budget)
+
+    head_words: list[str] = []
+    for word in words:
+        candidate = " ".join((*head_words, word))
+        if len(tokenizer.encode(candidate)) > head_budget:
+            break
+        head_words.append(word)
+
+    tail_words: list[str] = []
+    for word in reversed(words):
+        candidate = " ".join((word, *reversed(tail_words)))
+        if len(tokenizer.encode(candidate)) > tail_budget:
+            break
+        tail_words.append(word)
+    tail_words.reverse()
+
+    if not head_words or not tail_words:
+        return tokenizer.decode(token_ids[-token_budget:])
+    return " ".join(head_words) + marker + " ".join(tail_words)
 
 
 def _fit_prompt_history(
@@ -168,7 +176,7 @@ def _fit_prompt_history(
     )
     content_budget = max(1, block_size - len(skeleton))
     # Keep a minimum system instruction while prioritizing the current request.
-    system_budget = min(len(system_tokens), max(8, content_budget // 4))
+    system_budget = min(len(system_tokens), max(8, content_budget // 6))
     user_budget = max(1, content_budget - system_budget)
 
     if system_messages:
