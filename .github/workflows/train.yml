@@ -218,31 +218,32 @@ jobs:
           fi
           python -m atlas_ai.train "${args[@]}"
 
-      - name: Evaluate generated responses
+      - name: Run deterministic capability benchmark
+        run: |
+          python -m atlas_ai.evaluate \
+            --checkpoint artifacts/atlas/best \
+            --output artifacts/atlas/evaluation.json \
+            --max-new-tokens 48 \
+            --minimum-passes 3
+
+      - name: Decide whether candidate can replace bootstrap checkpoint
+        id: quality-gate
         run: |
           python - <<'PY'
-          from atlas_ai.chat import load_checkpoint, reply
+          import json
+          import os
+          from pathlib import Path
 
-          model, tokenizer, device, step = load_checkpoint("artifacts/atlas/best", "cpu")
-          prompts = [
-              "Hello. Introduce yourself.",
-              "What is 2 + 2? Explain briefly.",
-              "Why do plants need sunlight?",
-              "Explain the difference between weather and climate.",
-          ]
-          print(f"Evaluating checkpoint at step {step:,}.")
-          for prompt in prompts:
-              answer = reply(
-                  model, tokenizer, device,
-                  [{"role": "user", "content": prompt}],
-                  max_new_tokens=64,
-                  temperature=0.7,
-              )
-              print()
-              print(f"USER: {prompt}")
-              print(f"ATLAS: {answer}")
-              if not answer.strip():
-                  raise SystemExit(f"Empty response for prompt: {prompt}")
+          report = json.loads(
+              Path("artifacts/atlas/evaluation.json").read_text(encoding="utf-8")
+          )
+          eligible = bool(report["promotion_eligible"])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"promote={'true' if eligible else 'false'}\n")
+          print(
+              f"Capability benchmark: {report['passed']}/{report['total']} passed. "
+              f"Promotion {'allowed' if eligible else 'withheld'}."
+          )
           PY
 
       - name: Validate checkpoint and summarize training
@@ -295,6 +296,9 @@ jobs:
               weights_only=False,
           )
           config = checkpoint["model_config"]
+          evaluation = json.loads(
+              (root / "evaluation.json").read_text(encoding="utf-8")
+          )
           summary = [
               "## Atlas training result",
               "",
@@ -304,6 +308,8 @@ jobs:
               f"- Best checkpoint step: **{best_checkpoint['step']:,}**",
               f"- Embedding width / layers / heads: **{config['n_embd']} / {config['n_layer']} / {config['n_head']}**",
               f"- Training metric evaluations: **{len(records)}**",
+              f"- Capability benchmark: **{evaluation['passed']}/{evaluation['total']}**",
+              f"- Bootstrap promotion: **{'eligible' if evaluation['promotion_eligible'] else 'withheld'}**",
               "",
               "Validation losses are training metrics, not proof of coherent conversation. Review the generated samples in the preceding step.",
           ]
@@ -320,6 +326,7 @@ jobs:
           retention-days: 90
 
       - name: Publish persistent checkpoint release
+        if: steps.quality-gate.outputs.promote == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -329,3 +336,8 @@ jobs:
           else
             gh release create atlas-bootstrap artifacts/atlas/atlas.pt artifacts/atlas/tokenizer.json artifacts/atlas-best.pt --target "$GITHUB_SHA" --title "Atlas trained checkpoint" --notes "Trained from random initialization. Download atlas.pt, atlas-best.pt, and tokenizer.json."
           fi
+
+      - name: Keep previous bootstrap when candidate fails capability checks
+        if: steps.quality-gate.outputs.promote != 'true'
+        run: |
+          echo "Candidate checkpoint was retained as a workflow artifact but was not promoted. The existing atlas-bootstrap release remains unchanged because fewer than 3 of 5 capability checks passed." >> "$GITHUB_STEP_SUMMARY"
