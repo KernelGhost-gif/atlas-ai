@@ -80,9 +80,10 @@ def _truncate_user_tokens(
     token_budget: int,
     tokenizer: BPETokenizer,
 ) -> str:
-    """Keep both the opening instruction and final question when context is tight."""
+    """Keep both message edges without cutting a word in half."""
+    full_text = tokenizer.decode(token_ids)
     if len(token_ids) <= token_budget:
-        return tokenizer.decode(token_ids)
+        return full_text
     if token_budget <= 0:
         return ""
 
@@ -92,14 +93,27 @@ def _truncate_user_tokens(
     if content_budget < 2:
         return tokenizer.decode(token_ids[-token_budget:])
 
-    head_budget = max(1, content_budget // 3)
-    tail_budget = content_budget - head_budget
-    if tail_budget < 1:
-        return tokenizer.decode(token_ids[-token_budget:])
+    chars_per_token = len(full_text) / max(1, len(token_ids))
+    content_chars = max(2, int(content_budget * chars_per_token))
+    head_chars = max(1, content_chars // 3)
+    tail_chars = max(1, content_chars - head_chars)
 
-    beginning = tokenizer.decode(token_ids[:head_budget])
-    ending = tokenizer.decode(token_ids[-tail_budget:])
-    return beginning + marker + ending
+    head = full_text[:head_chars]
+    if len(head) < len(full_text) and not full_text[len(head)].isspace():
+        boundary = head.rfind(" ")
+        if boundary > 0:
+            head = head[:boundary]
+
+    tail_start = max(0, len(full_text) - tail_chars)
+    tail = full_text[tail_start:]
+    if tail_start > 0 and not full_text[tail_start - 1].isspace():
+        boundary = full_text.find(" ", tail_start)
+        if boundary >= 0:
+            tail = full_text[boundary + 1 :]
+
+    if not head.strip() or not tail.strip():
+        return tokenizer.decode(token_ids[-token_budget:])
+    return head.rstrip() + marker + tail.lstrip()
 
 
 def _fit_prompt_history(
@@ -153,7 +167,8 @@ def _fit_prompt_history(
         f"{SPECIAL_TOKENS[1]}\n{SPECIAL_TOKENS[2]}\n{SPECIAL_TOKENS[3]}"
     )
     content_budget = max(1, block_size - len(skeleton))
-    system_budget = min(len(system_tokens), max(1, content_budget // 4))
+    # Reserve most of the remaining context for the actual user request.
+    system_budget = min(len(system_tokens), max(1, content_budget // 8))
     user_budget = max(1, content_budget - system_budget)
 
     if system_messages:
