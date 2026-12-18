@@ -19,6 +19,7 @@ from atlas_ai.model import AtlasModel, ModelConfig
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
 CURRENT_LOSS_MODE = "assistant_context_windows_v3"
+CURRENT_VALIDATION_MODE = "fixed_validation_windows_v1"
 SUPPORTED_RESUME_LOSS_MODES = {
     "assistant_only_v1",
     "assistant_context_windows_v2",
@@ -219,6 +220,29 @@ def fingerprint_texts(texts: list[str]) -> str:
     return digest.hexdigest()
 
 
+def select_validation_windows(
+    valid_starts: torch.Tensor,
+    batch_size: int,
+    eval_steps: int,
+    seed: int,
+) -> torch.Tensor:
+    """Select one reproducible validation sample without consuming training RNG."""
+    if valid_starts.ndim != 1 or valid_starts.numel() == 0:
+        raise ValueError("valid_starts must be a non-empty one-dimensional tensor.")
+    if batch_size < 1 or eval_steps < 1:
+        raise ValueError("batch_size and eval_steps must be positive.")
+
+    sample_count = min(valid_starts.numel(), batch_size * eval_steps)
+    generator = torch.Generator(device=valid_starts.device)
+    generator.manual_seed(seed)
+    indices = torch.randperm(
+        valid_starts.numel(),
+        generator=generator,
+        device=valid_starts.device,
+    )[:sample_count]
+    return valid_starts[indices].sort().values
+
+
 def save_checkpoint(
     output: Path,
     model: AtlasModel,
@@ -233,6 +257,7 @@ def save_checkpoint(
     payload: dict[str, Any] = {
         "format_version": 1,
         "loss_mode": CURRENT_LOSS_MODE,
+        "validation_mode": CURRENT_VALIDATION_MODE,
         "model_config": model.config.__dict__,
         "model_state": model.state_dict(),
         "tokenizer": tokenizer.to_dict(),
@@ -288,7 +313,9 @@ def train(args: argparse.Namespace) -> Path:
 
     resume_payload: dict[str, Any] | None = None
     objective_changed = False
+    validation_changed = False
     previous_loss_mode: str | None = None
+    previous_validation_mode: str | None = None
     if args.resume_from:
         resume_dir = Path(args.resume_from)
         checkpoint_path = resume_dir / "atlas.pt"
@@ -307,6 +334,8 @@ def train(args: argparse.Namespace) -> Path:
                 "This checkpoint uses an unsupported training objective."
             )
         objective_changed = previous_loss_mode != CURRENT_LOSS_MODE
+        previous_validation_mode = resume_payload.get("validation_mode")
+        validation_changed = previous_validation_mode != CURRENT_VALIDATION_MODE
         if resume_payload.get("dataset_fingerprint") != dataset_fingerprint:
             raise ValueError(
                 "The resume checkpoint was trained on different data. "
@@ -367,6 +396,16 @@ def train(args: argparse.Namespace) -> Path:
         f"assistant targets: {train_supervised:,} train / {val_supervised:,} validation; "
         f"response windows: {train_windows.numel():,} train / {val_windows.numel():,} validation."
     )
+    validation_eval_windows = select_validation_windows(
+        val_windows,
+        args.batch_size,
+        args.eval_steps,
+        args.seed,
+    )
+    print(
+        f"Fixed validation sample: {validation_eval_windows.numel():,} windows "
+        f"({CURRENT_VALIDATION_MODE})."
+    )
 
     config = ModelConfig(
         vocab_size=tokenizer.vocab_size,
@@ -399,8 +438,8 @@ def train(args: argparse.Namespace) -> Path:
         optimizer.load_state_dict(resume_payload["optimizer_state"])
         start_step = int(resume_payload.get("step", 0))
         best_val_loss = float(resume_payload.get("best_val_loss", float("inf")))
-        if objective_changed:
-            # Validation losses from older window policies are not comparable.
+        if objective_changed or validation_changed:
+            # Prior scores use a different target or validation-window policy.
             best_val_loss = float("inf")
         _restore_rng_state(resume_payload)
         if start_step >= args.steps:
@@ -419,12 +458,18 @@ def train(args: argparse.Namespace) -> Path:
         source: torch.Tensor,
         assistant_mask: torch.Tensor,
         valid_starts: torch.Tensor,
+        selected_starts: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if valid_starts.numel() == 0:
             raise RuntimeError("No assistant-aligned windows are available.")
-        selected = valid_starts[
-            torch.randint(valid_starts.numel(), (args.batch_size,))
-        ]
+        if selected_starts is None:
+            selected = valid_starts[
+                torch.randint(valid_starts.numel(), (args.batch_size,))
+            ]
+        else:
+            if selected_starts.numel() == 0:
+                raise RuntimeError("An explicit batch must contain at least one window.")
+            selected = selected_starts
         starts = selected.tolist()
         x = torch.stack(
             [source[start : start + args.block_size] for start in starts]
@@ -448,21 +493,40 @@ def train(args: argparse.Namespace) -> Path:
 
     def estimate_loss() -> float:
         model.eval()
-        values: list[float] = []
+        weighted_loss = 0.0
+        supervised_tokens = 0
         with torch.inference_mode():
-            for _ in range(args.eval_steps):
-                xb, yb = get_batch(val_data, val_assistant_mask, val_windows)
+            for offset in range(0, validation_eval_windows.numel(), args.batch_size):
+                batch_starts = validation_eval_windows[
+                    offset : offset + args.batch_size
+                ]
+                xb, yb = get_batch(
+                    val_data,
+                    val_assistant_mask,
+                    val_windows,
+                    selected_starts=batch_starts,
+                )
                 _, loss = model(xb, yb)
                 assert loss is not None
-                values.append(float(loss.item()))
+                batch_token_count = int((yb != -100).sum().item())
+                weighted_loss += float(loss.item()) * batch_token_count
+                supervised_tokens += batch_token_count
         model.train()
-        return sum(values) / len(values)
+        if supervised_tokens == 0:
+            raise RuntimeError("The fixed validation sample contains no assistant targets.")
+        return weighted_loss / supervised_tokens
 
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "training_metrics.jsonl"
-    if objective_changed and metrics_path.exists():
-        previous_metrics = output / f"training_metrics_{previous_loss_mode}.jsonl"
+    if (objective_changed or validation_changed) and metrics_path.exists():
+        if objective_changed:
+            archive_label = str(previous_loss_mode)
+        else:
+            archive_label = (
+                f"{previous_loss_mode}_{previous_validation_mode or 'unversioned'}"
+            )
+        previous_metrics = output / f"training_metrics_{archive_label}.jsonl"
         suffix = 1
         while previous_metrics.exists():
             previous_metrics = output / (
@@ -487,6 +551,7 @@ def train(args: argparse.Namespace) -> Path:
     if (
         resume_payload is not None
         and not objective_changed
+        and not validation_changed
         and not metrics_path.exists()
         and math.isfinite(best_val_loss)
     ):
@@ -496,6 +561,7 @@ def train(args: argparse.Namespace) -> Path:
             "validation_loss": best_val_loss,
             "learning_rate": 0.0,
             "loss_mode": CURRENT_LOSS_MODE,
+            "validation_mode": CURRENT_VALIDATION_MODE,
             "resumed_baseline": True,
         }
         metrics_path.write_text(
@@ -540,6 +606,7 @@ def train(args: argparse.Namespace) -> Path:
                 "validation_loss": validation_loss,
                 "learning_rate": learning_rate,
                 "loss_mode": CURRENT_LOSS_MODE,
+                "validation_mode": CURRENT_VALIDATION_MODE,
                 "train_assistant_token_fraction": train_supervised / len(train_data),
                 "validation_assistant_token_fraction": val_supervised / len(val_data),
             }
