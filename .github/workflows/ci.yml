@@ -289,7 +289,8 @@ jobs:
       - name: Add generated replies to the workflow summary
         run: |
           cat artifacts/latest-responses.md >> "$GITHUB_STEP_SUMMARY"
-          printf '\\n\\n---\\n\\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '\n\n---\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat artifacts/best-responses.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload raw generated replies
         uses: actions/upload-artifact@v4
