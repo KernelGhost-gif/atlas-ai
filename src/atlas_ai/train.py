@@ -7,8 +7,8 @@ import hashlib
 import json
 import math
 import random
-from collections.abc import Sequence
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,6 @@ import torch
 from atlas_ai.data import load_training_texts
 from atlas_ai.model import AtlasModel, ModelConfig
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
-
 
 CURRENT_LOSS_MODE = "assistant_context_windows_v3"
 SUPPORTED_RESUME_LOSS_MODES = {
