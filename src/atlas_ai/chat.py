@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -75,6 +76,56 @@ def make_prompt(history: list[dict[str, str]]) -> str:
     return "".join(parts)
 
 
+def _truncate_user_tokens(
+    token_ids: list[int],
+    token_budget: int,
+    tokenizer: BPETokenizer,
+) -> str:
+    """Keep both message edges using complete words and exact token budgets."""
+    full_text = tokenizer.decode(token_ids)
+    if len(token_ids) <= token_budget:
+        return full_text
+    if token_budget <= 0:
+        return ""
+
+    marker = "\n…\n"
+    content_budget = token_budget - len(tokenizer.encode(marker))
+    if content_budget < 2:
+        return tokenizer.decode(token_ids[-token_budget:])
+
+    words = list(re.finditer(r"\S+", full_text))
+    if len(words) < 2:
+        return tokenizer.decode(token_ids[-token_budget:])
+
+    # Keep a compact opening anchor; reserve most tokens for the final question.
+    head_budget = max(1, content_budget // 8)
+    head_budget = max(
+        head_budget,
+        min(len(tokenizer.encode(words[0].group())), content_budget - 1),
+    )
+    tail_budget = max(1, content_budget - head_budget)
+
+    head_end = 0
+    for word in words:
+        candidate = full_text[: word.end()].strip()
+        if len(tokenizer.encode(candidate)) > head_budget:
+            break
+        head_end = word.end()
+
+    tail_start = len(full_text)
+    for word in reversed(words):
+        candidate = full_text[word.start() :].strip()
+        if len(tokenizer.encode(candidate)) > tail_budget:
+            break
+        tail_start = word.start()
+
+    head = full_text[:head_end].rstrip()
+    tail = full_text[tail_start:].lstrip()
+    if not head or not tail:
+        return tokenizer.decode(token_ids[-token_budget:])
+    return head + marker + tail
+
+
 def _fit_prompt_history(
     history: list[dict[str, str]],
     tokenizer: BPETokenizer,
@@ -126,7 +177,8 @@ def _fit_prompt_history(
         f"{SPECIAL_TOKENS[1]}\n{SPECIAL_TOKENS[2]}\n{SPECIAL_TOKENS[3]}"
     )
     content_budget = max(1, block_size - len(skeleton))
-    system_budget = min(len(system_tokens), max(1, content_budget // 4))
+    # Keep a minimum system instruction while prioritizing the current request.
+    system_budget = min(len(system_tokens), max(8, content_budget // 6))
     user_budget = max(1, content_budget - system_budget)
 
     if system_messages:
@@ -139,14 +191,22 @@ def _fit_prompt_history(
                 "content": tokenizer.decode(system_tokens[:system_budget]),
             }
         ]
-    conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
+    conversation[-1]["content"] = _truncate_user_tokens(
+        user_tokens,
+        user_budget,
+        tokenizer,
+    )
 
     prompt_ids = encode_current()
-    # Token boundaries can shift around the framing newlines; shave the user text
-    # until the encoded prompt fits exactly rather than slicing off its end.
+    # Re-encoding the omission marker can change token boundaries. Reduce the
+    # user budget until the complete framed prompt fits without slicing its end.
     while len(prompt_ids) > block_size and user_budget > 1:
         user_budget -= 1
-        conversation[-1]["content"] = tokenizer.decode(user_tokens[:user_budget])
+        conversation[-1]["content"] = _truncate_user_tokens(
+            user_tokens,
+            user_budget,
+            tokenizer,
+        )
         prompt_ids = encode_current()
 
     while len(prompt_ids) > block_size and system_budget > 1:
