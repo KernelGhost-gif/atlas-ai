@@ -313,8 +313,8 @@ jobs:
               "",
               "Validation losses are training metrics, not proof of coherent conversation. Review the generated samples in the preceding step.",
           ]
-          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\\n".join(summary), encoding="utf-8")
-          print("\\n".join(summary))
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary), encoding="utf-8")
+          print("\n".join(summary))
           PY
 
       - name: Upload trained checkpoint
