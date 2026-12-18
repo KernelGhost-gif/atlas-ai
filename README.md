@@ -185,6 +185,8 @@ The repository has two workflows:
 3. Choose the dataset size, optimizer steps, model width and depth.
 4. Start the run and download the `atlas-checkpoint` artifact when it completes.
 
+The manual workflow resumes the published checkpoint only when its architecture, optimizer state and exact dataset fingerprint match the selected run. If the checkpoint is missing or incompatible (for example, after changing width, depth or dataset size), it starts a fresh run from random initialization rather than failing or loading incompatible weights.
+
 Both workflows use a GitHub-hosted CPU runner. Training can take a while; model size, data subset and step count affect the result. No secret API key is required. For substantially faster training, adapt the workflow to a properly configured self-hosted GPU runner.
 
 A checkpoint artifact contains:
