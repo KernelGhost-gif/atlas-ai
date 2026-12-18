@@ -530,7 +530,7 @@ def train(args: argparse.Namespace) -> Path:
         suffix = 1
         while previous_metrics.exists():
             previous_metrics = output / (
-                f"training_metrics_{previous_loss_mode}_{suffix}.jsonl"
+                f"training_metrics_{archive_label}_{suffix}.jsonl"
             )
             suffix += 1
         metrics_path.replace(previous_metrics)
