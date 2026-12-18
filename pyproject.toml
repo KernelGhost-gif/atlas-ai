@@ -20,6 +20,7 @@ dev = ["pytest>=8.0", "ruff>=0.9"]
 [project.scripts]
 atlas-train = "atlas_ai.train:main"
 atlas-chat = "atlas_ai.chat:main"
+atlas-eval = "atlas_ai.evaluate:main"
 atlas-index = "atlas_ai.knowledge:main"
 atlas-tables = "atlas_ai.tables:main"
 

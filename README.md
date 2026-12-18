@@ -224,7 +224,9 @@ Training checkpoints record an objective version. `assistant_context_windows_v3`
 
 Atlas uses assistant-only next-token loss. User messages and system instructions remain in the context, but only assistant response tokens contribute to the gradient. This is a better fit for instruction-following than treating the entire serialized transcript as equally valuable output. Validation loss is measured on held-out assistant response tokens.
 
-Every training workflow prints several real generations (greeting, arithmetic, plant science and a weather/climate distinction). These samples are recorded in the Actions log for inspection. A non-empty reply is only a runtime smoke check, not a claim of semantic quality.
+Every training run now executes a deterministic five-task capability benchmark covering exact instruction copying, arithmetic, geography, basic science and numeric comparison. A candidate is promoted to the persistent `atlas-bootstrap` release only when at least 3 of 5 checks pass. Candidates that miss the threshold remain available as workflow artifacts with their complete `evaluation.json` report; the previous persistent checkpoint is not overwritten. This small benchmark is a promotion guard, not a comprehensive measure of language ability or factual reliability.
+
+Run the same benchmark locally with `python -m atlas_ai.evaluate --checkpoint ./checkpoints/atlas/best --output evaluation.json`.
 
 ## Model and training controls
 
