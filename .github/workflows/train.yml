@@ -218,11 +218,19 @@ jobs:
           fi
           python -m atlas_ai.train "${args[@]}"
 
-      - name: Run deterministic capability benchmark
+      - name: Evaluate the latest checkpoint
+        run: |
+          python -m atlas_ai.evaluate \
+            --checkpoint artifacts/atlas \
+            --output artifacts/atlas/evaluation-latest.json \
+            --max-new-tokens 48 \
+            --minimum-passes 3
+
+      - name: Evaluate the best-validation checkpoint
         run: |
           python -m atlas_ai.evaluate \
             --checkpoint artifacts/atlas/best \
-            --output artifacts/atlas/evaluation.json \
+            --output artifacts/atlas/evaluation-best.json \
             --max-new-tokens 48 \
             --minimum-passes 3
 
@@ -234,14 +242,20 @@ jobs:
           import os
           from pathlib import Path
 
-          report = json.loads(
-              Path("artifacts/atlas/evaluation.json").read_text(encoding="utf-8")
+          latest = json.loads(
+              Path("artifacts/atlas/evaluation-latest.json").read_text(encoding="utf-8")
           )
-          eligible = bool(report["promotion_eligible"])
+          best = json.loads(
+              Path("artifacts/atlas/evaluation-best.json").read_text(encoding="utf-8")
+          )
+          eligible = bool(
+              latest["promotion_eligible"] and best["promotion_eligible"]
+          )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"promote={'true' if eligible else 'false'}\n")
           print(
-              f"Capability benchmark: {report['passed']}/{report['total']} passed. "
+              f"Latest checkpoint: {latest['passed']}/{latest['total']} passed; "
+              f"best checkpoint: {best['passed']}/{best['total']} passed. "
               f"Promotion {'allowed' if eligible else 'withheld'}."
           )
           PY
@@ -296,8 +310,11 @@ jobs:
               weights_only=False,
           )
           config = checkpoint["model_config"]
-          evaluation = json.loads(
-              (root / "evaluation.json").read_text(encoding="utf-8")
+          evaluation_latest = json.loads(
+              (root / "evaluation-latest.json").read_text(encoding="utf-8")
+          )
+          evaluation_best = json.loads(
+              (root / "evaluation-best.json").read_text(encoding="utf-8")
           )
           summary = [
               "## Atlas training result",
@@ -308,8 +325,9 @@ jobs:
               f"- Best checkpoint step: **{best_checkpoint['step']:,}**",
               f"- Embedding width / layers / heads: **{config['n_embd']} / {config['n_layer']} / {config['n_head']}**",
               f"- Training metric evaluations: **{len(records)}**",
-              f"- Capability benchmark: **{evaluation['passed']}/{evaluation['total']}**",
-              f"- Bootstrap promotion: **{'eligible' if evaluation['promotion_eligible'] else 'withheld'}**",
+              f"- Latest checkpoint benchmark: **{evaluation_latest['passed']}/{evaluation_latest['total']}**",
+              f"- Best checkpoint benchmark: **{evaluation_best['passed']}/{evaluation_best['total']}**",
+              f"- Bootstrap promotion: **{'eligible' if evaluation_latest['promotion_eligible'] and evaluation_best['promotion_eligible'] else 'withheld'}**",
               "",
               "Validation losses are training metrics, not proof of coherent conversation. Review the generated samples in the preceding step.",
           ]
@@ -340,4 +358,4 @@ jobs:
       - name: Keep previous bootstrap when candidate fails capability checks
         if: steps.quality-gate.outputs.promote != 'true'
         run: |
-          echo "Candidate checkpoint was retained as a workflow artifact but was not promoted. The existing atlas-bootstrap release remains unchanged because fewer than 3 of 5 capability checks passed." >> "$GITHUB_STEP_SUMMARY"
+          echo "Candidate checkpoint was retained as a workflow artifact but was not promoted. Both the latest and best-validation checkpoints must independently pass at least 3 of 5 capability checks before the persistent release is replaced." >> "$GITHUB_STEP_SUMMARY"
