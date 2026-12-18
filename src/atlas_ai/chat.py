@@ -88,7 +88,7 @@ def _truncate_user_tokens(
     if token_budget <= 0:
         return ""
 
-    marker = "\n[... earlier content omitted ...]\n"
+    marker = "\n…\n"
     content_budget = token_budget - len(tokenizer.encode(marker))
     if content_budget < 2:
         return tokenizer.decode(token_ids[-token_budget:])
