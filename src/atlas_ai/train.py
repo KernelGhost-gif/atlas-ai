@@ -243,6 +243,29 @@ def select_validation_windows(
     return valid_starts[indices].sort().values
 
 
+def fingerprint_validation_sample(
+    validation_texts: list[str],
+    selected_starts: torch.Tensor,
+    args: argparse.Namespace,
+) -> str:
+    """Fingerprint the data and settings that define the fixed validation sample."""
+    digest = hashlib.sha256()
+    digest.update(fingerprint_texts(validation_texts).encode("ascii"))
+    settings = {
+        "validation_mode": CURRENT_VALIDATION_MODE,
+        "seed": int(args.seed),
+        "validation_fraction": float(args.val_fraction),
+        "max_tokens": int(args.max_tokens),
+        "block_size": int(args.block_size),
+        "batch_size": int(args.batch_size),
+        "eval_steps": int(args.eval_steps),
+    }
+    digest.update(json.dumps(settings, sort_keys=True).encode("utf-8"))
+    for start in selected_starts.tolist():
+        digest.update(int(start).to_bytes(8, "little", signed=False))
+    return digest.hexdigest()
+
+
 def save_checkpoint(
     output: Path,
     model: AtlasModel,
@@ -250,6 +273,7 @@ def save_checkpoint(
     step: int,
     optimizer: torch.optim.Optimizer,
     dataset_fingerprint: str,
+    validation_fingerprint: str,
     best_val_loss: float,
     args: argparse.Namespace,
 ) -> None:
@@ -258,6 +282,7 @@ def save_checkpoint(
         "format_version": 1,
         "loss_mode": CURRENT_LOSS_MODE,
         "validation_mode": CURRENT_VALIDATION_MODE,
+        "validation_fingerprint": validation_fingerprint,
         "model_config": model.config.__dict__,
         "model_state": model.state_dict(),
         "tokenizer": tokenizer.to_dict(),
@@ -316,6 +341,7 @@ def train(args: argparse.Namespace) -> Path:
     validation_changed = False
     previous_loss_mode: str | None = None
     previous_validation_mode: str | None = None
+    previous_validation_fingerprint: str | None = None
     if args.resume_from:
         resume_dir = Path(args.resume_from)
         checkpoint_path = resume_dir / "atlas.pt"
@@ -335,6 +361,7 @@ def train(args: argparse.Namespace) -> Path:
             )
         objective_changed = previous_loss_mode != CURRENT_LOSS_MODE
         previous_validation_mode = resume_payload.get("validation_mode")
+        previous_validation_fingerprint = resume_payload.get("validation_fingerprint")
         validation_changed = previous_validation_mode != CURRENT_VALIDATION_MODE
         if resume_payload.get("dataset_fingerprint") != dataset_fingerprint:
             raise ValueError(
@@ -402,9 +429,18 @@ def train(args: argparse.Namespace) -> Path:
         args.eval_steps,
         args.seed,
     )
+    validation_fingerprint = fingerprint_validation_sample(
+        val_texts,
+        validation_eval_windows,
+        args,
+    )
+    validation_changed = (
+        validation_changed
+        or previous_validation_fingerprint != validation_fingerprint
+    )
     print(
         f"Fixed validation sample: {validation_eval_windows.numel():,} windows "
-        f"({CURRENT_VALIDATION_MODE})."
+        f"({CURRENT_VALIDATION_MODE}, fingerprint {validation_fingerprint[:12]})."
     )
 
     config = ModelConfig(
@@ -523,8 +559,13 @@ def train(args: argparse.Namespace) -> Path:
         if objective_changed:
             archive_label = str(previous_loss_mode)
         else:
+            previous_fingerprint = (
+                previous_validation_fingerprint[:12]
+                if previous_validation_fingerprint
+                else "unversioned"
+            )
             archive_label = (
-                f"{previous_loss_mode}_{previous_validation_mode or 'unversioned'}"
+                f"{previous_validation_mode or 'unversioned'}_{previous_fingerprint}"
             )
         previous_metrics = output / f"training_metrics_{archive_label}.jsonl"
         suffix = 1
@@ -544,6 +585,7 @@ def train(args: argparse.Namespace) -> Path:
             start_step,
             optimizer,
             dataset_fingerprint,
+            validation_fingerprint,
             best_val_loss,
             args,
         )
@@ -562,6 +604,7 @@ def train(args: argparse.Namespace) -> Path:
             "learning_rate": 0.0,
             "loss_mode": CURRENT_LOSS_MODE,
             "validation_mode": CURRENT_VALIDATION_MODE,
+            "validation_fingerprint": validation_fingerprint,
             "resumed_baseline": True,
         }
         metrics_path.write_text(
@@ -607,6 +650,7 @@ def train(args: argparse.Namespace) -> Path:
                 "learning_rate": learning_rate,
                 "loss_mode": CURRENT_LOSS_MODE,
                 "validation_mode": CURRENT_VALIDATION_MODE,
+                "validation_fingerprint": validation_fingerprint,
                 "train_assistant_token_fraction": train_supervised / len(train_data),
                 "validation_assistant_token_fraction": val_supervised / len(val_data),
             }
@@ -626,6 +670,7 @@ def train(args: argparse.Namespace) -> Path:
                     step,
                     optimizer,
                     dataset_fingerprint,
+                    validation_fingerprint,
                     best_val_loss,
                     args,
                 )
@@ -638,6 +683,7 @@ def train(args: argparse.Namespace) -> Path:
                 step,
                 optimizer,
                 dataset_fingerprint,
+                validation_fingerprint,
                 best_val_loss,
                 args,
             )
