@@ -56,4 +56,4 @@ def test_prompt_fitting_preserves_long_message_edges_and_final_question() -> Non
     assert len(prompt_ids) <= 64
     assert "TASK:" in prompt
     assert "FINAL QUESTION:" in prompt
-    assert "earlier content omitted" in prompt
+    assert "…" in prompt
