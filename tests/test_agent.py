@@ -487,3 +487,24 @@ def test_agent_routes_code_requests_and_saves_only_explicit_valid_files(
     assert result.trace[-1].status == "success"
     assert calls[0][0]["role"] == "system"
     assert "software-engineering mode" in calls[0][0]["content"]
+
+def test_knowledge_index_ignores_symlinks_outside_selected_directory(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    outside = tmp_path / "private.md"
+    outside.write_text(
+        "classified orchid protocol sentinel",
+        encoding="utf-8",
+    )
+    (docs / "external.md").symlink_to(outside)
+    (docs / "local.md").write_text(
+        "Local notes describe ordinary garden plants.",
+        encoding="utf-8",
+    )
+
+    knowledge = KnowledgeBase.from_directory(docs)
+
+    assert {chunk.source for chunk in knowledge.chunks} == {"local.md"}
+    assert knowledge.search("classified orchid protocol sentinel") == []
