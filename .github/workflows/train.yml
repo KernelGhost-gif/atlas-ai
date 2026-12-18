@@ -100,6 +100,7 @@ jobs:
           PY
 
       - name: Download and verify published best checkpoint
+        id: verify-seed
         env:
           GH_TOKEN: ${{ github.token }}
           ATLAS_WIDTH: ${{ inputs.width || '192' }}
@@ -107,29 +108,46 @@ jobs:
           ATLAS_STEPS: ${{ inputs.steps || '75000' }}
         run: |
           mkdir -p artifacts/seed
-          gh release download atlas-bootstrap --pattern atlas-best.pt --dir artifacts/seed
-          mv artifacts/seed/atlas-best.pt artifacts/seed/atlas.pt
+          if gh release download atlas-bootstrap --pattern atlas-best.pt --dir artifacts/seed; then
+            mv artifacts/seed/atlas-best.pt artifacts/seed/atlas.pt
+          else
+            echo "resume=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No published seed checkpoint was available; training will start from random initialization."
+            exit 0
+          fi
           python - <<'PY'
           import os
+
           import torch
 
           from atlas_ai.data import load_training_texts
           from atlas_ai.train import fingerprint_texts
 
-          checkpoint = torch.load(
-              "artifacts/seed/atlas.pt",
-              map_location="cpu",
-              weights_only=False,
-          )
+          def train_from_scratch(reason: str) -> None:
+              print(f"::notice::Seed checkpoint is not reusable: {reason}")
+              print("Starting this run from random initialization.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  handle.write("resume=false\n")
+              raise SystemExit(0)
+
+          try:
+              checkpoint = torch.load(
+                  "artifacts/seed/atlas.pt",
+                  map_location="cpu",
+                  weights_only=False,
+              )
+          except Exception as error:
+              train_from_scratch(f"checkpoint could not be loaded ({error})")
+
           if checkpoint.get("loss_mode") not in {
               "assistant_only_v1",
               "assistant_context_windows_v2",
           }:
-              raise SystemExit("The published checkpoint has an unsupported training objective.")
+              train_from_scratch("the checkpoint uses an unsupported training objective")
           if "optimizer_state" not in checkpoint:
-              raise SystemExit("The published checkpoint cannot be resumed.")
+              train_from_scratch("the checkpoint has no optimizer state")
 
-          config = checkpoint["model_config"]
+          config = checkpoint.get("model_config", {})
           expected = {
               "block_size": 192,
               "n_embd": int(os.environ["ATLAS_WIDTH"]),
@@ -142,32 +160,56 @@ jobs:
               if config.get(key) != value
           }
           if mismatches:
-              raise SystemExit(f"Resume architecture mismatch: {mismatches}")
+              train_from_scratch(f"requested architecture differs: {mismatches}")
 
           texts = load_training_texts("data/ultrachat.jsonl")
           fingerprint = fingerprint_texts(texts)
           if checkpoint.get("dataset_fingerprint") != fingerprint:
-              raise SystemExit(
-                  "The streamed corpus differs from the checkpoint's training data; "
-                  "refusing an invalid resume."
-              )
+              train_from_scratch("the streamed corpus differs from the checkpoint training data")
 
-          start_step = int(checkpoint["step"])
+          start_step = int(checkpoint.get("step", 0))
           target_steps = int(os.environ["ATLAS_STEPS"])
           if start_step >= target_steps:
-              raise SystemExit(
-                  f"Published checkpoint is already at step {start_step}; "
-                  f"requested target is {target_steps}."
+              train_from_scratch(
+                  f"checkpoint step {start_step} is not below requested target {target_steps}"
               )
+
           print(
               f"Verified resumable checkpoint at step {start_step:,}; "
               f"continuing to {target_steps:,} with the same corpus and architecture."
           )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("resume=true\n")
           PY
 
       - name: Train Atlas with expanded capacity
+        env:
+          ATLAS_RESUME: ${{ steps.verify-seed.outputs.resume }}
         run: |
-          python -m atlas_ai.train --data data/ultrachat.jsonl --output artifacts/atlas --steps "${{ inputs.steps || '75000' }}" --resume-from artifacts/seed --vocab-size 1024 --block-size 192 --n-embd "${{ inputs.width || '192' }}" --n-layer "${{ inputs.layers || '6' }}" --n-head 4 --batch-size 8 --tokenizer-max-chars 1000000 --eval-every 1000 --eval-steps 10 --save-every 2000 --seed 1337 --cpu-threads 2 --device cpu
+          args=(
+            --data data/ultrachat.jsonl
+            --output artifacts/atlas
+            --steps "${{ inputs.steps || '75000' }}"
+            --vocab-size 1024
+            --block-size 192
+            --n-embd "${{ inputs.width || '192' }}"
+            --n-layer "${{ inputs.layers || '6' }}"
+            --n-head 4
+            --batch-size 8
+            --tokenizer-max-chars 1000000
+            --eval-every 1000
+            --eval-steps 10
+            --save-every 2000
+            --seed 1337
+            --cpu-threads 2
+            --device cpu
+          )
+          if [ "$ATLAS_RESUME" = "true" ]; then
+            args+=(--resume-from artifacts/seed)
+          else
+            echo "Training from random initialization because no compatible seed is available."
+          fi
+          python -m atlas_ai.train "\${args[@]}"
 
       - name: Evaluate generated responses
         run: |
