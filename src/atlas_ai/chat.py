@@ -95,7 +95,7 @@ def _truncate_user_tokens(
 
     chars_per_token = len(full_text) / max(1, len(token_ids))
     content_chars = max(2, int(content_budget * chars_per_token))
-    head_chars = max(1, content_chars // 3)
+    head_chars = max(1, content_chars // 4)
     tail_chars = max(1, content_chars - head_chars)
 
     head = full_text[:head_chars]
@@ -167,8 +167,8 @@ def _fit_prompt_history(
         f"{SPECIAL_TOKENS[1]}\n{SPECIAL_TOKENS[2]}\n{SPECIAL_TOKENS[3]}"
     )
     content_budget = max(1, block_size - len(skeleton))
-    # Reserve most of the remaining context for the actual user request.
-    system_budget = min(len(system_tokens), max(1, content_budget // 8))
+    # Keep a minimum system instruction while prioritizing the current request.
+    system_budget = min(len(system_tokens), max(8, content_budget // 4))
     user_budget = max(1, content_budget - system_budget)
 
     if system_messages:
