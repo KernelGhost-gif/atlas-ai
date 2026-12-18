@@ -25,13 +25,12 @@ on:
         default: "6"
         type: choice
         options: ["2", "3", "4", "6"]
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/train.yml"
-
 permissions:
   contents: write
+
+concurrency:
+  group: atlas-training
+  cancel-in-progress: false
 
 jobs:
   train:
