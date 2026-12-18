@@ -235,3 +235,67 @@ jobs:
         if: steps.quality-gate.outputs.promote != 'true'
         run: |
           echo "Candidate artifacts were retained, but both latest and best checkpoints must pass at least 3 of 5 capability checks before atlas-bootstrap is replaced." >> "$GITHUB_STEP_SUMMARY"
+
+  published-checkpoint-responses:
+    name: Generate sample replies from published Atlas checkpoints
+    needs: [test]
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU inference dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e . --no-deps
+
+      - name: Download published latest and best checkpoints
+        run: |
+          mkdir -p artifacts/latest artifacts/best
+          curl --fail --location --retry 3 \
+            https://github.com/KernelGhost-gif/atlas-ai/releases/download/atlas-bootstrap/atlas.pt \
+            --output artifacts/latest/atlas.pt
+          curl --fail --location --retry 3 \
+            https://github.com/KernelGhost-gif/atlas-ai/releases/download/atlas-bootstrap/atlas-best.pt \
+            --output artifacts/best/atlas.pt
+          curl --fail --location --retry 3 \
+            https://github.com/KernelGhost-gif/atlas-ai/releases/download/atlas-bootstrap/tokenizer.json \
+            --output artifacts/latest/tokenizer.json
+          cp artifacts/latest/tokenizer.json artifacts/best/tokenizer.json
+          sha256sum artifacts/latest/atlas.pt artifacts/best/atlas.pt artifacts/latest/tokenizer.json
+
+      - name: Run varied prompts against latest checkpoint
+        run: |
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/latest \
+            --label latest \
+            --output artifacts/latest-responses.md
+
+      - name: Run varied prompts against best checkpoint
+        run: |
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/best \
+            --label best-validation \
+            --output artifacts/best-responses.md
+
+      - name: Add generated replies to the workflow summary
+        run: |
+          cat artifacts/latest-responses.md >> "$GITHUB_STEP_SUMMARY"
+          printf '\n\n---\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat artifacts/best-responses.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload raw generated replies
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-live-checkpoint-responses
+          path: artifacts/*-responses.md
+          if-no-files-found: error
+          retention-days: 30
