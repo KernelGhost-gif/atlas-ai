@@ -10,6 +10,7 @@ from atlas_ai.train import (
     assistant_target_mask,
     build_parser,
     encode_training_corpus,
+    select_validation_windows,
     split_texts,
     train,
 )
@@ -162,6 +163,65 @@ def test_response_window_offsets_cover_long_answers_without_mid_answer_start_onl
         covered[start + 1 : start + 33] |= mask[start + 1 : start + 33]
     assert torch.all(covered[mask])
 
+
+
+
+def test_validation_window_selection_is_stable_and_does_not_consume_training_rng() -> None:
+    valid_starts = torch.arange(0, 300, 3, dtype=torch.long)
+    torch.manual_seed(1234)
+    rng_before = torch.get_rng_state().clone()
+
+    selected = select_validation_windows(
+        valid_starts,
+        batch_size=4,
+        eval_steps=5,
+        seed=77,
+    )
+
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    assert selected.numel() == 20
+    assert selected.tolist() == sorted(set(selected.tolist()))
+    assert set(selected.tolist()).issubset(set(valid_starts.tolist()))
+
+    torch.manual_seed(9876)
+    second_rng_before = torch.get_rng_state().clone()
+    repeated = select_validation_windows(
+        valid_starts,
+        batch_size=4,
+        eval_steps=5,
+        seed=77,
+    )
+    assert torch.equal(torch.get_rng_state(), second_rng_before)
+    assert torch.equal(selected, repeated)
+
+
+def test_validation_window_selection_uses_all_available_windows() -> None:
+    valid_starts = torch.tensor([9, 3, 15], dtype=torch.long)
+
+    selected = select_validation_windows(
+        valid_starts,
+        batch_size=8,
+        eval_steps=10,
+        seed=42,
+    )
+
+    assert selected.tolist() == [3, 9, 15]
+
+
+def test_validation_window_selection_rejects_invalid_inputs() -> None:
+    try:
+        select_validation_windows(torch.empty(0, dtype=torch.long), 2, 2, 1)
+    except ValueError as error:
+        assert "valid_starts" in str(error)
+    else:
+        raise AssertionError("Empty validation starts must be rejected.")
+
+    try:
+        select_validation_windows(torch.tensor([1]), 0, 2, 1)
+    except ValueError as error:
+        assert "batch_size" in str(error)
+    else:
+        raise AssertionError("A non-positive batch size must be rejected.")
 
 def test_split_texts_is_deterministic_and_disjoint() -> None:
     texts = [f"conversation {index}" for index in range(20)]
@@ -373,6 +433,76 @@ def test_v2_checkpoint_resumes_with_new_gap_free_objective(tmp_path) -> None:
         for item in archived_metrics
     )
 
+
+
+
+def test_resume_resets_best_loss_when_validation_policy_changes(tmp_path) -> None:
+    data_path = tmp_path / "tiny.jsonl"
+    _write_tiny_corpus(data_path)
+    checkpoint_dir = tmp_path / "checkpoint"
+
+    train(_tiny_args(data_path, checkpoint_dir, 2))
+    checkpoint_path = checkpoint_dir / "atlas.pt"
+    best_checkpoint_path = checkpoint_dir / "best" / "atlas.pt"
+
+    for path in (checkpoint_path, best_checkpoint_path):
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload["validation_mode"] = "sampled_random_v0"
+        payload["best_val_loss"] = 0.0
+        torch.save(payload, path)
+
+    metrics_path = checkpoint_dir / "training_metrics.jsonl"
+    previous_metrics = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    for item in previous_metrics:
+        item["validation_mode"] = "sampled_random_v0"
+    metrics_path.write_text(
+        "".join(json.dumps(item) + "\n" for item in previous_metrics),
+        encoding="utf-8",
+    )
+
+    train(
+        _tiny_args(
+            data_path,
+            checkpoint_dir,
+            3,
+            ["--resume-from", str(checkpoint_dir)],
+        )
+    )
+
+    resumed = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    best = torch.load(best_checkpoint_path, map_location="cpu", weights_only=False)
+    current_metrics = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    archived_path = (
+        checkpoint_dir
+        / "training_metrics_assistant_context_windows_v3_sampled_random_v0.jsonl"
+    )
+    archived_metrics = [
+        json.loads(line)
+        for line in archived_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    assert resumed["validation_mode"] == "fixed_validation_windows_v1"
+    assert best["validation_mode"] == "fixed_validation_windows_v1"
+    assert resumed["best_val_loss"] > 0.0
+    assert current_metrics
+    assert all(
+        item["validation_mode"] == "fixed_validation_windows_v1"
+        for item in current_metrics
+    )
+    assert archived_metrics
+    assert all(
+        item["validation_mode"] == "sampled_random_v0"
+        for item in archived_metrics
+    )
 
 def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path) -> None:
     text_path = tmp_path / "notes.txt"
