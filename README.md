@@ -101,6 +101,8 @@ pip install "datasets==3.6.0" "huggingface_hub<1.0"
 python -m atlas_ai.prepare_data --output data/ultrachat.jsonl --limit 10000
 ```
 
+Raw TXT lines, JSON strings, and JSONL rows with a `text` field are treated as assistant training examples. Short conversations are padded for window sampling; padding tokens are excluded from the loss.
+
 You can also provide your own lawful, appropriately licensed data. Atlas does not bundle conversation data or silently download it during inference.
 
 ### 3. Train Atlas from random initialization
