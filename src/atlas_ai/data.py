@@ -42,9 +42,17 @@ def serialize_conversation(
     return "".join(parts)
 
 
+def _assistant_example(text: str) -> str:
+    """Represent unlabelled corpus text as an assistant training target."""
+    content = text.strip()
+    if not content:
+        return ""
+    return serialize_conversation([{"role": "assistant", "content": content}])
+
+
 def _row_to_text(row: Any) -> str:
     if isinstance(row, str):
-        return row.strip()
+        return _assistant_example(row)
     if not isinstance(row, dict):
         return ""
     messages = row.get("messages")
@@ -61,7 +69,7 @@ def _row_to_text(row: Any) -> str:
             normalized.append({"role": role, "content": content})
         return serialize_conversation(normalized)
     if isinstance(row.get("text"), str):
-        return row["text"].strip()
+        return _assistant_example(row["text"])
     prompt = row.get("prompt")
     answer = row.get("completion", row.get("response"))
     if isinstance(prompt, str) and isinstance(answer, str):
@@ -78,9 +86,9 @@ def load_training_texts(path: str | Path, limit: int | None = None) -> list[str]
 
     if source.suffix.lower() == ".txt":
         texts = [
-            line.strip()
+            example
             for line in source.read_text(encoding="utf-8").splitlines()
-            if line.strip()
+            if (example := _assistant_example(line))
         ]
     elif source.suffix.lower() == ".json":
         payload = json.loads(source.read_text(encoding="utf-8"))
