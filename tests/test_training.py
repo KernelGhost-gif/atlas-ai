@@ -155,6 +155,13 @@ def test_response_window_offsets_cover_long_answers_without_mid_answer_start_onl
     assert starts == sorted(set(starts))
     assert all(start + 33 <= len(token_ids) for start in starts)
 
+    # Every assistant response token, including the end-of-turn marker, must
+    # appear in at least one supervised target window.
+    covered = torch.zeros_like(mask)
+    for start in starts:
+        covered[start + 1 : start + 33] |= mask[start + 1 : start + 33]
+    assert torch.all(covered[mask])
+
 
 def test_split_texts_is_deterministic_and_disjoint() -> None:
     texts = [f"conversation {index}" for index in range(20)]
