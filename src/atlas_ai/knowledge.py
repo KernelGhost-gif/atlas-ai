@@ -129,7 +129,16 @@ class KnowledgeBase:
 
         chunks: list[KnowledgeChunk] = []
         for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.casefold() not in _SUPPORTED_SUFFIXES:
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or path.suffix.casefold() not in _SUPPORTED_SUFFIXES
+            ):
+                continue
+            try:
+                resolved_path = path.resolve(strict=True)
+                resolved_path.relative_to(root)
+            except (OSError, RuntimeError, ValueError):
                 continue
             if path.stat().st_size > max_file_bytes:
                 continue
