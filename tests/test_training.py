@@ -296,8 +296,6 @@ def test_legacy_checkpoint_can_resume_into_response_aligned_training(tmp_path) -
     assert (resumed_dir / "best" / "atlas.pt").is_file()
 
 
-
-
 def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path) -> None:
     text_path = tmp_path / "notes.txt"
     text_path.write_text(
