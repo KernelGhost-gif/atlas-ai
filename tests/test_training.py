@@ -10,6 +10,7 @@ from atlas_ai.train import (
     assistant_target_mask,
     build_parser,
     encode_training_corpus,
+    fingerprint_validation_sample,
     select_validation_windows,
     split_texts,
     train,
@@ -194,6 +195,32 @@ def test_validation_window_selection_is_stable_and_does_not_consume_training_rng
     assert torch.equal(torch.get_rng_state(), second_rng_before)
     assert torch.equal(selected, repeated)
 
+
+
+
+def test_validation_fingerprint_changes_with_validation_split_and_sample_settings(tmp_path) -> None:
+    data_path = tmp_path / "tiny.jsonl"
+    _write_tiny_corpus(data_path)
+    args = _tiny_args(data_path, tmp_path / "checkpoint", 2)
+    texts = ["validation example one", "validation example two"]
+    starts = torch.tensor([3, 9, 15, 21], dtype=torch.long)
+
+    original = fingerprint_validation_sample(texts, starts, args)
+    repeated = fingerprint_validation_sample(texts, starts.clone(), args)
+    assert original == repeated
+
+    args.seed += 1
+    assert fingerprint_validation_sample(texts, starts, args) != original
+    args.seed -= 1
+
+    args.eval_steps += 1
+    assert fingerprint_validation_sample(texts, starts, args) != original
+    args.eval_steps -= 1
+
+    assert (
+        fingerprint_validation_sample(texts + ["new held-out text"], starts, args)
+        != original
+    )
 
 def test_validation_window_selection_uses_all_available_windows() -> None:
     valid_starts = torch.tensor([9, 3, 15], dtype=torch.long)
@@ -445,9 +472,11 @@ def test_resume_resets_best_loss_when_validation_policy_changes(tmp_path) -> Non
     checkpoint_path = checkpoint_dir / "atlas.pt"
     best_checkpoint_path = checkpoint_dir / "best" / "atlas.pt"
 
+    old_validation_fingerprint = "previous-sample-fingerprint"
     for path in (checkpoint_path, best_checkpoint_path):
         payload = torch.load(path, map_location="cpu", weights_only=False)
-        payload["validation_mode"] = "sampled_random_v0"
+        payload["validation_mode"] = "fixed_validation_windows_v1"
+        payload["validation_fingerprint"] = old_validation_fingerprint
         payload["best_val_loss"] = 0.0
         torch.save(payload, path)
 
@@ -458,7 +487,8 @@ def test_resume_resets_best_loss_when_validation_policy_changes(tmp_path) -> Non
         if line.strip()
     ]
     for item in previous_metrics:
-        item["validation_mode"] = "sampled_random_v0"
+        item["validation_mode"] = "fixed_validation_windows_v1"
+        item["validation_fingerprint"] = old_validation_fingerprint
     metrics_path.write_text(
         "".join(json.dumps(item) + "\n" for item in previous_metrics),
         encoding="utf-8",
@@ -482,7 +512,10 @@ def test_resume_resets_best_loss_when_validation_policy_changes(tmp_path) -> Non
     ]
     archived_path = (
         checkpoint_dir
-        / "training_metrics_assistant_context_windows_v3_sampled_random_v0.jsonl"
+        / (
+            "training_metrics_fixed_validation_windows_v1_"
+            f"{old_validation_fingerprint[:12]}.jsonl"
+        )
     )
     archived_metrics = [
         json.loads(line)
@@ -492,15 +525,18 @@ def test_resume_resets_best_loss_when_validation_policy_changes(tmp_path) -> Non
 
     assert resumed["validation_mode"] == "fixed_validation_windows_v1"
     assert best["validation_mode"] == "fixed_validation_windows_v1"
+    assert resumed["validation_fingerprint"] != old_validation_fingerprint
+    assert best["validation_fingerprint"] == resumed["validation_fingerprint"]
     assert resumed["best_val_loss"] > 0.0
     assert current_metrics
     assert all(
         item["validation_mode"] == "fixed_validation_windows_v1"
+        and item["validation_fingerprint"] == resumed["validation_fingerprint"]
         for item in current_metrics
     )
     assert archived_metrics
     assert all(
-        item["validation_mode"] == "sampled_random_v0"
+        item["validation_fingerprint"] == old_validation_fingerprint
         for item in archived_metrics
     )
 
