@@ -17,19 +17,19 @@ BENCHMARK: tuple[dict[str, str], ...] = (
         "name": "exact_instruction_copy",
         "prompt": "Reply with exactly this identifier and nothing else: ORCHID-731.",
         "expected": "ORCHID-731",
-        "pattern": r"^\\s*ORCHID-731[.!]?\\s*$",
+        "pattern": r"^\s*ORCHID-731[.!]?\s*$",
     },
     {
         "name": "basic_arithmetic",
         "prompt": "What is 2 + 2? Answer with the number only.",
         "expected": "4 as a standalone number",
-        "pattern": r"(?<!\d)4(?!\d)",
+        "pattern": r"^\s*4[.!]?\s*$",
     },
     {
         "name": "basic_geography",
         "prompt": "What is the capital city of France? Answer only with the city name.",
         "expected": "Paris",
-        "pattern": r"\bparis\b",
+        "pattern": r"^\s*paris[.!]?\s*$",
     },
     {
         "name": "basic_science",
@@ -38,13 +38,13 @@ BENCHMARK: tuple[dict[str, str], ...] = (
             "chemical energy? Answer only with the process name."
         ),
         "expected": "photosynthesis",
-        "pattern": r"\bphotosynthesis\b",
+        "pattern": r"^\s*photosynthesis[.!]?\s*$",
     },
     {
         "name": "numeric_comparison",
         "prompt": "Which number is greater, 8 or 5? Answer only with the greater digit.",
         "expected": "8 as a standalone number",
-        "pattern": r"(?<!\d)8(?!\d)",
+        "pattern": r"^\s*8[.!]?\s*$",
     },
 )
 
