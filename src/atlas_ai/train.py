@@ -110,6 +110,9 @@ def _assistant_window_offsets(
     end_of_turn_id = SPECIAL_TO_ID["<|eot|>"]
     max_start = len(token_ids) - block_size - 1
     context_budget = max(1, block_size // 2)
+    # Each window supervises block_size - context_budget + 1 response positions.
+    # Advance by that coverage width so consecutive windows never leave target gaps.
+    response_window_stride = block_size - context_budget + 1
     mask = assistant_mask.tolist()
     starts: set[int] = set()
 
@@ -132,7 +135,7 @@ def _assistant_window_offsets(
         for target_position in range(
             response_start,
             response_end + 1,
-            block_size,
+            response_window_stride,
         ):
             window_start = min(
                 max(0, target_position - context_budget),

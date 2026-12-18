@@ -111,9 +111,10 @@ python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas 
 
 The tokenizer is learned from a distributed sample across the training conversations, rather than only the first part of the file. Conversations are split into training and validation sets before tokenization, preventing the tail-only validation split from biasing the score. Training writes resumable checkpoints and a `training_metrics.jsonl` history. A decreasing validation loss shows that next-token prediction is improving; it does not, by itself, prove coherent conversation.
 
-Training uses response-aligned windows: each sampled window is anchored to an
-assistant reply and includes the preceding conversation context. Long replies are
-covered by successive windows. This avoids training primarily on arbitrary mid-answer
+Training uses overlapping response-aligned windows: each window is anchored
+to an assistant reply and includes the preceding conversation context. The window
+stride matches its supervised coverage, so long replies are covered without dropping
+target tokens between windows. This avoids training primarily on arbitrary mid-answer
 continuations that are disconnected from the user question.
 
 
