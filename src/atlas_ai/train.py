@@ -7,8 +7,8 @@ import hashlib
 import json
 import math
 import random
-from collections import deque
 from collections.abc import Sequence
+from collections import deque
 from pathlib import Path
 from typing import Any
 
