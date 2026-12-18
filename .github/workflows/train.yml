@@ -144,6 +144,7 @@ jobs:
           if checkpoint.get("loss_mode") not in {
               "assistant_only_v1",
               "assistant_context_windows_v2",
+              "assistant_context_windows_v3",
           }:
               train_from_scratch("the checkpoint uses an unsupported training objective")
           if "optimizer_state" not in checkpoint:

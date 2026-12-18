@@ -18,6 +18,13 @@ from atlas_ai.data import load_training_texts
 from atlas_ai.model import AtlasModel, ModelConfig
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
+CURRENT_LOSS_MODE = "assistant_context_windows_v3"
+SUPPORTED_RESUME_LOSS_MODES = {
+    "assistant_only_v1",
+    "assistant_context_windows_v2",
+    CURRENT_LOSS_MODE,
+}
+
 
 def select_device(requested: str) -> torch.device:
     if requested != "auto":
@@ -225,7 +232,7 @@ def save_checkpoint(
     output.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "format_version": 1,
-        "loss_mode": "assistant_context_windows_v2",
+        "loss_mode": CURRENT_LOSS_MODE,
         "model_config": model.config.__dict__,
         "model_state": model.state_dict(),
         "tokenizer": tokenizer.to_dict(),
@@ -280,7 +287,8 @@ def train(args: argparse.Namespace) -> Path:
     )
 
     resume_payload: dict[str, Any] | None = None
-    legacy_resume = False
+    objective_changed = False
+    previous_loss_mode: str | None = None
     if args.resume_from:
         resume_dir = Path(args.resume_from)
         checkpoint_path = resume_dir / "atlas.pt"
@@ -294,14 +302,11 @@ def train(args: argparse.Namespace) -> Path:
         if resume_payload.get("format_version") != 1:
             raise ValueError("Unsupported resume checkpoint format.")
         previous_loss_mode = resume_payload.get("loss_mode")
-        if previous_loss_mode not in {
-            "assistant_only_v1",
-            "assistant_context_windows_v2",
-        }:
+        if previous_loss_mode not in SUPPORTED_RESUME_LOSS_MODES:
             raise ValueError(
                 "This checkpoint uses an unsupported training objective."
             )
-        legacy_resume = previous_loss_mode == "assistant_only_v1"
+        objective_changed = previous_loss_mode != CURRENT_LOSS_MODE
         if resume_payload.get("dataset_fingerprint") != dataset_fingerprint:
             raise ValueError(
                 "The resume checkpoint was trained on different data. "
@@ -394,8 +399,8 @@ def train(args: argparse.Namespace) -> Path:
         optimizer.load_state_dict(resume_payload["optimizer_state"])
         start_step = int(resume_payload.get("step", 0))
         best_val_loss = float(resume_payload.get("best_val_loss", float("inf")))
-        if legacy_resume:
-            # Old random-slice metrics are not comparable with response-aligned windows.
+        if objective_changed:
+            # Validation losses from older window policies are not comparable.
             best_val_loss = float("inf")
         _restore_rng_state(resume_payload)
         if start_step >= args.steps:
@@ -456,15 +461,15 @@ def train(args: argparse.Namespace) -> Path:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     metrics_path = output / "training_metrics.jsonl"
-    if legacy_resume and metrics_path.exists():
-        legacy_metrics = output / "training_metrics_assistant_only_v1.jsonl"
+    if objective_changed and metrics_path.exists():
+        previous_metrics = output / f"training_metrics_{previous_loss_mode}.jsonl"
         suffix = 1
-        while legacy_metrics.exists():
-            legacy_metrics = output / (
-                f"training_metrics_assistant_only_v1_{suffix}.jsonl"
+        while previous_metrics.exists():
+            previous_metrics = output / (
+                f"training_metrics_{previous_loss_mode}_{suffix}.jsonl"
             )
             suffix += 1
-        metrics_path.replace(legacy_metrics)
+        metrics_path.replace(previous_metrics)
 
     best_checkpoint_path = output / "best" / "atlas.pt"
     if resume_payload is not None and not best_checkpoint_path.is_file():
@@ -481,7 +486,7 @@ def train(args: argparse.Namespace) -> Path:
 
     if (
         resume_payload is not None
-        and not legacy_resume
+        and not objective_changed
         and not metrics_path.exists()
         and math.isfinite(best_val_loss)
     ):
@@ -490,7 +495,7 @@ def train(args: argparse.Namespace) -> Path:
             "train_loss": best_val_loss,
             "validation_loss": best_val_loss,
             "learning_rate": 0.0,
-            "loss_mode": "assistant_context_windows_v2",
+            "loss_mode": CURRENT_LOSS_MODE,
             "resumed_baseline": True,
         }
         metrics_path.write_text(
@@ -534,7 +539,7 @@ def train(args: argparse.Namespace) -> Path:
                 "train_loss": train_loss,
                 "validation_loss": validation_loss,
                 "learning_rate": learning_rate,
-                "loss_mode": "assistant_context_windows_v2",
+                "loss_mode": CURRENT_LOSS_MODE,
                 "train_assistant_token_fraction": train_supervised / len(train_data),
                 "validation_assistant_token_fraction": val_supervised / len(val_data),
             }
