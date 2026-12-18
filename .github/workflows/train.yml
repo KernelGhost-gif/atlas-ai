@@ -216,7 +216,7 @@ jobs:
           else
             echo "Training from random initialization because no compatible seed is available."
           fi
-          python -m atlas_ai.train "\${args[@]}"
+          python -m atlas_ai.train "${args[@]}"
 
       - name: Evaluate generated responses
         run: |
