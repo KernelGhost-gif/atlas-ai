@@ -216,6 +216,8 @@ python -m atlas_ai.train --data data/ultrachat.jsonl --output checkpoints/atlas 
 
 Periodic saves are written atomically, so an interrupted run can continue from its latest completed save. The `best/` subdirectory contains the checkpoint with the lowest measured validation loss.
 
+Training checkpoints record an objective version. `assistant_context_windows_v3` identifies the gap-free response-window policy. Older `assistant_context_windows_v2` and `assistant_only_v1` checkpoints can still be resumed when the dataset and model shape match, but their old validation scores are not compared with the new objective: the previous metric history is archived and a fresh validation baseline is established.
+
 ## Training objective
 
 Atlas uses assistant-only next-token loss. User messages and system instructions remain in the context, but only assistant response tokens contribute to the gradient. This is a better fit for instruction-following than treating the entire serialized transcript as equally valuable output. Validation loss is measured on held-out assistant response tokens.
