@@ -119,6 +119,8 @@ stride matches its supervised coverage, so long replies are covered without drop
 target tokens between windows. This avoids training primarily on arbitrary mid-answer
 continuations that are disconnected from the user question.
 
+Validation loss uses a fixed, seeded sample of response windows selected once per run. Every checkpoint is scored on the same sample, and the score is weighted by the number of supervised assistant tokens. Checkpoints record the `fixed_validation_windows_v1` validation policy separately from the training objective. When resuming a checkpoint with a different or missing validation policy, Atlas archives the old metrics and establishes a fresh best-validation baseline instead of comparing incompatible scores.
+
 
 ### 4. Give Atlas tools and local knowledge
 
