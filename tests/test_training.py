@@ -305,14 +305,26 @@ def test_v2_checkpoint_resumes_with_new_gap_free_objective(tmp_path) -> None:
 
     train(_tiny_args(data_path, checkpoint_dir, 2))
     checkpoint_path = checkpoint_dir / "atlas.pt"
-    payload = torch.load(
-        checkpoint_path,
-        map_location="cpu",
-        weights_only=False,
+    best_checkpoint_path = checkpoint_dir / "best" / "atlas.pt"
+
+    for path in (checkpoint_path, best_checkpoint_path):
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload["loss_mode"] = "assistant_context_windows_v2"
+        payload["best_val_loss"] = 0.0
+        torch.save(payload, path)
+
+    metrics_path = checkpoint_dir / "training_metrics.jsonl"
+    old_metrics = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    for item in old_metrics:
+        item["loss_mode"] = "assistant_context_windows_v2"
+    metrics_path.write_text(
+        "".join(json.dumps(item) + "\n" for item in old_metrics),
+        encoding="utf-8",
     )
-    payload["loss_mode"] = "assistant_context_windows_v2"
-    payload["best_val_loss"] = 0.0
-    torch.save(payload, checkpoint_path)
 
     train(
         _tiny_args(
@@ -328,24 +340,39 @@ def test_v2_checkpoint_resumes_with_new_gap_free_objective(tmp_path) -> None:
         map_location="cpu",
         weights_only=False,
     )
-    metrics = [
+    best = torch.load(
+        best_checkpoint_path,
+        map_location="cpu",
+        weights_only=False,
+    )
+    new_metrics = [
         json.loads(line)
-        for line in (checkpoint_dir / "training_metrics.jsonl").read_text(
-            encoding="utf-8"
-        ).splitlines()
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    archived_path = (
+        checkpoint_dir / "training_metrics_assistant_context_windows_v2.jsonl"
+    )
+    archived_metrics = [
+        json.loads(line)
+        for line in archived_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
 
     assert resumed["loss_mode"] == "assistant_context_windows_v3"
+    assert best["loss_mode"] == "assistant_context_windows_v3"
     assert resumed["best_val_loss"] > 0.0
-    assert metrics
+    assert new_metrics
     assert all(
         item["loss_mode"] == "assistant_context_windows_v3"
-        for item in metrics
+        for item in new_metrics
     )
-    assert (
-        checkpoint_dir / "training_metrics_assistant_context_windows_v2.jsonl"
-    ).is_file()
+    assert archived_metrics
+    assert all(
+        item["loss_mode"] == "assistant_context_windows_v2"
+        for item in archived_metrics
+    )
+
 
 def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path) -> None:
     text_path = tmp_path / "notes.txt"
