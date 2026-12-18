@@ -139,6 +139,8 @@ jobs:
           except Exception as error:
               train_from_scratch(f"checkpoint could not be loaded ({error})")
 
+          if not isinstance(checkpoint, dict):
+              train_from_scratch("the checkpoint payload is not a mapping")
           if checkpoint.get("loss_mode") not in {
               "assistant_only_v1",
               "assistant_context_windows_v2",
@@ -147,7 +149,9 @@ jobs:
           if "optimizer_state" not in checkpoint:
               train_from_scratch("the checkpoint has no optimizer state")
 
-          config = checkpoint.get("model_config", {})
+          config = checkpoint.get("model_config")
+          if not isinstance(config, dict):
+              train_from_scratch("the checkpoint has no valid model configuration")
           expected = {
               "block_size": 192,
               "n_embd": int(os.environ["ATLAS_WIDTH"]),
@@ -167,8 +171,11 @@ jobs:
           if checkpoint.get("dataset_fingerprint") != fingerprint:
               train_from_scratch("the streamed corpus differs from the checkpoint training data")
 
-          start_step = int(checkpoint.get("step", 0))
-          target_steps = int(os.environ["ATLAS_STEPS"])
+          try:
+              start_step = int(checkpoint.get("step", 0))
+              target_steps = int(os.environ["ATLAS_STEPS"])
+          except (TypeError, ValueError):
+              train_from_scratch("checkpoint or requested step count is invalid")
           if start_step >= target_steps:
               train_from_scratch(
                   f"checkpoint step {start_step} is not below requested target {target_steps}"
