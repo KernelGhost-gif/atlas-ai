@@ -295,19 +295,22 @@ def test_legacy_checkpoint_can_resume_into_response_aligned_training(tmp_path) -
     assert checkpoint["loss_mode"] == "assistant_context_windows_v2"
     assert (resumed_dir / "best" / "atlas.pt").is_file()
 
+
+
+
 def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path) -> None:
     text_path = tmp_path / "notes.txt"
     text_path.write_text(
-        "Plants need light for photosynthesis.\\n"
-        "Water and carbon dioxide are raw materials.\\n",
+        "Plants need light for photosynthesis.\n"
+        "Water and carbon dioxide are raw materials.\n",
         encoding="utf-8",
     )
     plain_texts = load_training_texts(text_path)
 
     jsonl_path = tmp_path / "notes.jsonl"
     jsonl_path.write_text(
-        json.dumps({"text": "Chlorophyll absorbs light energy."}) + "\\n"
-        + json.dumps("Leaves exchange gases through stomata.") + "\\n",
+        json.dumps({"text": "Chlorophyll absorbs light energy."}) + "\n"
+        + json.dumps("Leaves exchange gases through stomata.") + "\n",
         encoding="utf-8",
     )
     jsonl_texts = load_training_texts(jsonl_path)
