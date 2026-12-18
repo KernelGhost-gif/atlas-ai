@@ -17,7 +17,7 @@ BENCHMARK: tuple[dict[str, str], ...] = (
         "name": "exact_instruction_copy",
         "prompt": "Reply with exactly this identifier and nothing else: ORCHID-731.",
         "expected": "ORCHID-731",
-        "pattern": r"(?<![A-Za-z0-9])ORCHID-731(?![A-Za-z0-9])",
+        "pattern": r"^\\s*ORCHID-731[.!]?\\s*$",
     },
     {
         "name": "basic_arithmetic",
@@ -27,7 +27,7 @@ BENCHMARK: tuple[dict[str, str], ...] = (
     },
     {
         "name": "basic_geography",
-        "prompt": "What is the capital city of France? Answer with one city only.",
+        "prompt": "What is the capital city of France? Answer only with the city name.",
         "expected": "Paris",
         "pattern": r"\bparis\b",
     },
@@ -35,14 +35,14 @@ BENCHMARK: tuple[dict[str, str], ...] = (
         "name": "basic_science",
         "prompt": (
             "What process do green plants use to convert light energy into "
-            "chemical energy? Give the process name."
+            "chemical energy? Answer only with the process name."
         ),
         "expected": "photosynthesis",
         "pattern": r"\bphotosynthesis\b",
     },
     {
         "name": "numeric_comparison",
-        "prompt": "Which number is greater, 8 or 5? Answer with the greater number only.",
+        "prompt": "Which number is greater, 8 or 5? Answer only with the greater digit.",
         "expected": "8 as a standalone number",
         "pattern": r"(?<!\d)8(?!\d)",
     },
