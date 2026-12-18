@@ -29,7 +29,7 @@ def test_benchmark_keeps_failed_answers_and_requires_threshold() -> None:
     answers = {
         "exact_instruction_copy": "ORCHID-731",
         "basic_arithmetic": "The answer is 42.",
-        "basic_geography": "The capital is Paris.",
+        "basic_geography": "Paris",
         "basic_science": "Plants make food from sunlight.",
         "numeric_comparison": "5",
     }
