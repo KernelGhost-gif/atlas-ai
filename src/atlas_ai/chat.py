@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -92,36 +93,36 @@ def _truncate_user_tokens(
     if content_budget < 2:
         return tokenizer.decode(token_ids[-token_budget:])
 
-    words = full_text.split()
+    words = list(re.finditer(r"\S+", full_text))
     if len(words) < 2:
         return tokenizer.decode(token_ids[-token_budget:])
 
     head_budget = max(1, content_budget // 4)
-    if words:
-        head_budget = max(
-            head_budget,
-            min(len(tokenizer.encode(words[0])), content_budget - 1),
-        )
+    head_budget = max(
+        head_budget,
+        min(len(tokenizer.encode(words[0].group())), content_budget - 1),
+    )
     tail_budget = max(1, content_budget - head_budget)
 
-    head_words: list[str] = []
+    head_end = 0
     for word in words:
-        candidate = " ".join((*head_words, word))
+        candidate = full_text[: word.end()].strip()
         if len(tokenizer.encode(candidate)) > head_budget:
             break
-        head_words.append(word)
+        head_end = word.end()
 
-    tail_words: list[str] = []
+    tail_start = len(full_text)
     for word in reversed(words):
-        candidate = " ".join((word, *reversed(tail_words)))
+        candidate = full_text[word.start() :].strip()
         if len(tokenizer.encode(candidate)) > tail_budget:
             break
-        tail_words.append(word)
-    tail_words.reverse()
+        tail_start = word.start()
 
-    if not head_words or not tail_words:
+    head = full_text[:head_end].rstrip()
+    tail = full_text[tail_start:].lstrip()
+    if not head or not tail:
         return tokenizer.decode(token_ids[-token_budget:])
-    return " ".join(head_words) + marker + " ".join(tail_words)
+    return head + marker + tail
 
 
 def _fit_prompt_history(
