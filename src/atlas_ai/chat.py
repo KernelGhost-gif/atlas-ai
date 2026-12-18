@@ -97,7 +97,8 @@ def _truncate_user_tokens(
     if len(words) < 2:
         return tokenizer.decode(token_ids[-token_budget:])
 
-    head_budget = max(1, content_budget // 4)
+    # Keep a compact opening anchor; reserve most tokens for the final question.
+    head_budget = max(1, content_budget // 8)
     head_budget = max(
         head_budget,
         min(len(tokenizer.encode(words[0].group())), content_budget - 1),
