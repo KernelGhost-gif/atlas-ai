@@ -616,3 +616,27 @@ def test_atlas_v2_training_and_streaming_reply(tmp_path) -> None:
     assert isinstance(answer, str)
     assert "".join(chunks).strip() == answer
 
+
+def test_unlikelihood_loss_penalizes_repeats_and_exempts_true_target() -> None:
+    from atlas_ai.train import compute_unlikelihood_loss
+
+    input_ids = torch.tensor([[10, 11, 12, 13]])
+    targets = torch.tensor([[11, 14, 15, 16]])
+    logits = torch.zeros((1, 4, 32))
+    # Encourage repeating token 10 at position 1 (where target is 14).
+    logits[0, 1, 10] = 5.0
+    loss_repeating = compute_unlikelihood_loss(logits, input_ids, targets, window=4)
+
+    logits_clean = torch.zeros((1, 4, 32))
+    logits_clean[0, 1, 14] = 5.0
+    loss_clean = compute_unlikelihood_loss(logits_clean, input_ids, targets, window=4)
+
+    assert torch.isfinite(loss_repeating) and loss_repeating.item() > 0.0
+    assert torch.isfinite(loss_clean)
+    assert loss_repeating.item() > loss_clean.item()
+
+    # All-ignored targets yield zero loss safely.
+    ignored = torch.full_like(targets, -100)
+    assert compute_unlikelihood_loss(logits, input_ids, ignored, window=4).item() == 0.0
+
+

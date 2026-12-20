@@ -182,3 +182,39 @@ def test_parameter_groups_exclude_norms_biases_and_embeddings_from_decay() -> No
     assert id(model.final_norm.weight) in no_decay_ids
     assert decay_ids.isdisjoint(no_decay_ids)
 
+
+def test_dry_penalty_targets_only_repeated_sequence_continuations() -> None:
+    from atlas_ai.model import _apply_dry_penalty
+
+    logits = torch.zeros((1, 20))
+    # Sequence ends with [3, 4], which previously preceded token 7.
+    generated = torch.tensor([[1, 2, 3, 4, 7, 8, 9, 3, 4]])
+    _apply_dry_penalty(
+        logits,
+        generated,
+        dry_multiplier=1.0,
+        dry_base=1.75,
+        dry_allowed_length=2,
+        dry_penalty_last_n=32,
+    )
+    assert logits[0, 7].item() < -0.5
+    assert logits[0, 1].item() == 0.0
+    assert logits[0, 5].item() == 0.0
+
+
+def test_min_p_sampling_prunes_low_probability_tail_tokens() -> None:
+    from atlas_ai.model import _sample_next_token
+
+    logits = torch.tensor([[10.0, 9.5, -5.0, -5.0, -5.0]])
+    torch.manual_seed(0)
+    picks = {
+        int(
+            _sample_next_token(
+                logits.clone(), temperature=1.0, top_k=0, top_p=1.0, min_p=0.1
+            ).item()
+        )
+        for _ in range(50)
+    }
+    assert picks.issubset({0, 1})
+
+

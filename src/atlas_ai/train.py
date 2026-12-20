@@ -361,6 +361,56 @@ def _restore_rng_state(checkpoint: dict[str, Any]) -> None:
         )
 
 
+def compute_unlikelihood_loss(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    window: int = 24,
+) -> torch.Tensor:
+    """Penalize assigning probability to recently repeated non-target tokens.
+
+    Implements token-level unlikelihood training (Welleck et al., ICLR 2020) over
+    a causal sliding context window while always exempting the true target and
+    special control tokens.
+    """
+    batch_size, seq_len, vocab_size = logits.shape
+    supervised = targets != -100
+    if not supervised.any() or window <= 0:
+        return logits.new_zeros(())
+
+    safe_targets = targets.clamp(min=0, max=vocab_size - 1)
+    neg_mask = torch.zeros(
+        (batch_size, seq_len, vocab_size),
+        dtype=torch.bool,
+        device=logits.device,
+    )
+    max_offset = min(window, seq_len)
+    for offset in range(max_offset):
+        if offset == 0:
+            prev_tokens = input_ids
+            valid_slice = slice(None)
+        else:
+            prev_tokens = input_ids[:, :-offset]
+            valid_slice = slice(offset, None)
+        idx = prev_tokens.clamp(min=0, max=vocab_size - 1).unsqueeze(-1)
+        neg_mask[:, valid_slice, :].scatter_(2, idx, True)
+
+    # Never penalize predicting the ground-truth next token.
+    neg_mask.scatter_(2, safe_targets.unsqueeze(-1), False)
+    # Never penalize special structural tokens (e.g. <|eot|>).
+    for special_id in SPECIAL_TO_ID.values():
+        if 0 <= special_id < vocab_size:
+            neg_mask[:, :, special_id] = False
+    neg_mask &= supervised.unsqueeze(-1)
+
+    probs = torch.nn.functional.softmax(logits.float(), dim=-1)
+    # Clamp strictly away from 1.0 to keep log(1 - p) finite and smooth.
+    one_minus_p = (1.0 - probs).clamp(min=1e-5)
+    ul_terms = -torch.log(one_minus_p) * neg_mask.float()
+    per_pos = ul_terms.sum(dim=-1) / neg_mask.float().sum(dim=-1).clamp(min=1.0)
+    return per_pos[supervised].mean().to(logits.dtype)
+
+
 def _compute_lr(
     step: int,
     total_steps: int,
@@ -400,6 +450,9 @@ def train(args: argparse.Namespace) -> Path:
     label_smoothing = float(getattr(args, "label_smoothing", 0.0))
     sampling_mode = getattr(args, "sampling_mode", "balanced")
     context_loss_weight = float(getattr(args, "context_loss_weight", 0.0))
+    unlikelihood_alpha = float(getattr(args, "unlikelihood_alpha", 0.0))
+    unlikelihood_window = int(getattr(args, "unlikelihood_window", 24))
+    max_minutes = float(getattr(args, "max_minutes", 0.0))
     requested_arch = getattr(args, "architecture", "atlas_v2")
 
     texts = load_training_texts(
@@ -713,6 +766,8 @@ def train(args: argparse.Namespace) -> Path:
     warmup_steps = max(1, min(args.steps // 20, 1000))
     run_start = time.perf_counter()
     tokens_processed = 0
+    deadline = run_start + max_minutes * 60.0 if max_minutes > 0.0 else None
+    stopped_early = False
 
     model.train()
     for step in range(start_step + 1, args.steps + 1):
@@ -733,18 +788,25 @@ def train(args: argparse.Namespace) -> Path:
             )
             tokens_processed += int(xb.numel())
             with autocast_ctx():
-                if context_loss_weight > 0.0:
+                if context_loss_weight > 0.0 or unlikelihood_alpha > 0.0:
                     logits, assistant_loss = model(
                         xb, yb, label_smoothing=label_smoothing
                     )
-                    ctx_loss = torch.nn.functional.cross_entropy(
-                        logits.reshape(-1, logits.size(-1)),
-                        y_all.reshape(-1),
-                        ignore_index=-100,
-                        label_smoothing=label_smoothing,
-                    )
                     assert assistant_loss is not None
-                    loss = assistant_loss + context_loss_weight * ctx_loss
+                    loss = assistant_loss
+                    if context_loss_weight > 0.0:
+                        ctx_loss = torch.nn.functional.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)),
+                            y_all.reshape(-1),
+                            ignore_index=-100,
+                            label_smoothing=label_smoothing,
+                        )
+                        loss = loss + context_loss_weight * ctx_loss
+                    if unlikelihood_alpha > 0.0:
+                        ul_loss = compute_unlikelihood_loss(
+                            logits, xb, yb, window=unlikelihood_window
+                        )
+                        loss = loss + unlikelihood_alpha * ul_loss
                 else:
                     _, loss = model(xb, yb, label_smoothing=label_smoothing)
                 assert loss is not None
@@ -759,10 +821,12 @@ def train(args: argparse.Namespace) -> Path:
         scaler.update()
         recent_losses.append(step_loss)
 
+        hit_deadline = deadline is not None and time.perf_counter() >= deadline
         should_evaluate = (
             step == start_step + 1
             or step % args.eval_every == 0
             or step == args.steps
+            or hit_deadline
         )
         if should_evaluate:
             train_loss = sum(recent_losses) / len(recent_losses)
@@ -804,7 +868,7 @@ def train(args: argparse.Namespace) -> Path:
                     system_prompt=system_prompt,
                 )
 
-        if step % args.save_every == 0 or step == args.steps:
+        if step % args.save_every == 0 or step == args.steps or hit_deadline:
             save_checkpoint(
                 output,
                 model,
@@ -818,7 +882,16 @@ def train(args: argparse.Namespace) -> Path:
                 system_prompt=system_prompt,
             )
             print(f"Saved resumable checkpoint at step {step:,}.")
+        if hit_deadline:
+            print(
+                f"Reached --max-minutes ({max_minutes:g}) at step {step:,}; "
+                "stopping cleanly with checkpoints saved."
+            )
+            stopped_early = True
+            break
 
+    if stopped_early:
+        print("Resume this run later with --resume-from to reach the full step target.")
     return output
 
 
@@ -861,6 +934,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional weight for auxiliary full-sequence language-modeling loss",
     )
     parser.add_argument(
+        "--unlikelihood-alpha",
+        type=float,
+        default=0.0,
+        help="weight for token-level unlikelihood loss penalizing recent repetition",
+    )
+    parser.add_argument(
+        "--unlikelihood-window",
+        type=int,
+        default=24,
+        help="number of preceding tokens inspected by unlikelihood loss",
+    )
+    parser.add_argument(
+        "--max-minutes",
+        type=float,
+        default=0.0,
+        help="gracefully save and stop after this many wall-clock minutes (0 disables)",
+    )
+    parser.add_argument(
         "--sampling-mode",
         choices=["balanced", "uniform"],
         default="balanced",
@@ -895,6 +986,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit("--label-smoothing must be in [0, 1).")
     if args.context_loss_weight < 0.0:
         raise SystemExit("--context-loss-weight must be non-negative.")
+    if args.unlikelihood_alpha < 0.0 or args.unlikelihood_window < 1:
+        raise SystemExit("--unlikelihood-alpha must be >= 0 and --unlikelihood-window >= 1.")
+    if args.max_minutes < 0.0:
+        raise SystemExit("--max-minutes must be non-negative.")
     train(args)
 
 

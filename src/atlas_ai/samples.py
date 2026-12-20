@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import torch
+
 from atlas_ai.agent import AtlasAgent
 from atlas_ai.chat import load_checkpoint, reply
 from atlas_ai.evaluate import repetition_metrics
@@ -30,10 +32,16 @@ def run_samples(
     temperature: float = 0.0,
     top_k: int = 0,
     top_p: float = 1.0,
+    min_p: float = 0.0,
     repetition_penalty: float = 1.0,
     frequency_penalty: float = 0.0,
     no_repeat_ngram_size: int = 0,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    seed: int = 1337,
 ) -> str:
+    torch.manual_seed(seed)
     model, tokenizer, device, step = load_checkpoint(checkpoint, "cpu")
 
     def generate(history: list[dict[str, str]]) -> str:
@@ -46,9 +54,13 @@ def run_samples(
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             repetition_penalty=repetition_penalty,
             frequency_penalty=frequency_penalty,
             no_repeat_ngram_size=no_repeat_ngram_size,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
         )
 
     agent = AtlasAgent(generate)
@@ -77,14 +89,17 @@ def run_samples(
     fluency = repetition_metrics(neural_answers)
     decode_desc = (
         f"greedy (temperature 0, rep={repetition_penalty:g}, "
-        f"freq={frequency_penalty:g}, no_repeat_ngram={no_repeat_ngram_size})"
+        f"dry={dry_multiplier:g}, no_repeat_ngram={no_repeat_ngram_size})"
         if temperature <= 0
         else (
-            f"sampled (temperature {temperature:g}, top_k={top_k}, top_p={top_p:g}, "
-            f"rep={repetition_penalty:g}, freq={frequency_penalty:g}, "
-            f"no_repeat_ngram={no_repeat_ngram_size})"
+            f"sampled (temp={temperature:g}, top_k={top_k}, top_p={top_p:g}, "
+            f"min_p={min_p:g}, rep={repetition_penalty:g}, dry={dry_multiplier:g}, "
+            f"no_repeat_ngram={no_repeat_ngram_size}, seed={seed})"
         )
     )
+    opener_note = f" | Repeated opener: {fluency['top_repeated_opener']}" if fluency[
+        "top_repeated_opener"
+    ] else ""
     header = [
         f"# Atlas generated replies — {label}",
         "",
@@ -94,6 +109,7 @@ def run_samples(
         f"- Decode mode: {decode_desc}",
         f"- Distinct-2: {fluency['distinct_2']:.4f} | "
         f"3-gram repeat rate: {fluency['repeat_3gram_rate']:.4f} | "
+        f"Opener diversity: {fluency['opener_diversity']:.4f}{opener_note} | "
         f"Avg words: {fluency['avg_words']:.1f}",
         "",
     ]
@@ -111,9 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--min-p", type=float, default=0.0)
     parser.add_argument("--repetition-penalty", type=float, default=1.0)
     parser.add_argument("--frequency-penalty", type=float, default=0.0)
+    parser.add_argument("--dry-multiplier", type=float, default=0.0)
+    parser.add_argument("--dry-base", type=float, default=1.75)
+    parser.add_argument("--dry-allowed-length", type=int, default=2)
     parser.add_argument("--no-repeat-ngram", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=1337)
     return parser
 
 
@@ -128,9 +149,14 @@ def main(argv: list[str] | None = None) -> None:
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
+        min_p=args.min_p,
         repetition_penalty=args.repetition_penalty,
         frequency_penalty=args.frequency_penalty,
         no_repeat_ngram_size=args.no_repeat_ngram,
+        dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        seed=args.seed,
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

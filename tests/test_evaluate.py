@@ -95,3 +95,17 @@ def test_repetition_metrics_detects_loops_vs_diverse_text() -> None:
     assert diverse["repeat_3gram_rate"] == 0.0
     assert diverse["distinct_2"] == 1.0
 
+
+def test_repetition_metrics_detects_cross_prompt_opener_collapse() -> None:
+    collapsed = repetition_metrics(
+        [
+            "There is not have a tree.",
+            "There is not have a planet.",
+            "There is not have a river.",
+            "Paris is the capital of France.",
+        ]
+    )
+    assert collapsed["opener_diversity"] == 0.5
+    assert "there is not" in collapsed["top_repeated_opener"]
+
+

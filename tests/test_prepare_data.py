@@ -1,15 +1,61 @@
 from __future__ import annotations
 
-from atlas_ai.prepare_data import curate_conversations, is_refusal_or_boilerplate
+from atlas_ai.prepare_data import (
+    curate_conversations,
+    is_refusal_or_boilerplate,
+    is_unsolicited_poem,
+    is_unsolicited_recipe,
+    row_to_messages,
+)
 
 
 def test_refusal_filter_catches_synthetic_boilerplate() -> None:
     assert is_refusal_or_boilerplate("I don't have access to your personal files.")
+    assert is_refusal_or_boilerplate("I do not have that information.")
     assert is_refusal_or_boilerplate("As an AI language model, I cannot do that.")
+    assert is_refusal_or_boilerplate("I am unable to answer that right now.")
     assert not is_refusal_or_boilerplate("Photosynthesis converts light into chemical energy.")
 
 
-def test_curate_conversations_filters_refusals_duplicates_and_long_messages() -> None:
+def test_row_to_messages_supports_dolly_and_alpaca_schemas() -> None:
+    dolly = row_to_messages(
+        {
+            "instruction": "What is the capital of Japan?",
+            "context": "",
+            "response": "The capital of Japan is Tokyo.",
+        }
+    )
+    alpaca = row_to_messages(
+        {
+            "instruction": "Reverse this word.",
+            "input": "atlas",
+            "output": "salta",
+        }
+    )
+    assert dolly == [
+        {"role": "user", "content": "What is the capital of Japan?"},
+        {"role": "assistant", "content": "The capital of Japan is Tokyo."},
+    ]
+    assert alpaca[0]["content"] == "Reverse this word.\n\natlas"
+    assert alpaca[1]["content"] == "salta"
+
+
+def test_recipe_and_poem_filters_only_drop_unsolicited_content() -> None:
+    recipe = "Ingredients:\n- 1 cup of water\n- 2 tablespoons olive oil"
+    assert is_unsolicited_recipe("Give three ways to save water.", recipe)
+    assert not is_unsolicited_recipe("Give me a simple soup recipe.", recipe)
+
+    poem = (
+        "Rain falls gently on the street\n"
+        "Silver puddles at my feet\n"
+        "Softly clouds begin to part\n"
+        "Quiet peace fills up my heart"
+    )
+    assert is_unsolicited_poem("Introduce yourself in one sentence.", poem)
+    assert not is_unsolicited_poem("Write a short poem about rain.", poem)
+
+
+def test_curate_conversations_filters_refusals_duplicates_recipes_and_opener_cap() -> None:
     rows = [
         {
             "messages": [
@@ -31,27 +77,36 @@ def test_curate_conversations_filters_refusals_duplicates_and_long_messages() ->
         },
         {
             "messages": [
-                {"role": "user", "content": "Too long"},
-                {"role": "assistant", "content": "x" * 200},
+                {"role": "user", "content": "How can I save water?"},
+                {"role": "assistant", "content": "Ingredients:\n- 1 cup of water\n- salt"},
             ]
         },
         {
             "messages": [
-                {"role": "user", "content": "Short ok"},
-                {"role": "assistant", "content": "Hi"},
+                {"role": "user", "content": "Tell me about Mars."},
+                {"role": "assistant", "content": "There is evidence of ancient rivers on Mars."},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "Tell me about Venus."},
+                {"role": "assistant", "content": "There is a thick toxic atmosphere on Venus."},
             ]
         },
     ]
 
     kept, stats = curate_conversations(
         rows,
+        limit=10,
         filter_quality=True,
-        max_message_chars=120,
+        max_message_chars=180,
         min_assistant_chars=10,
         deduplicate=True,
+        max_opener_fraction=0.1,
     )
 
-    assert len(kept) == 1
+    assert len(kept) == 2
     assert stats["dropped_duplicate"] == 1
     assert stats["dropped_refusal"] == 1
-    assert stats["dropped_length"] == 2
+    assert stats["dropped_recipe"] == 1
+    assert stats["dropped_opener_cap"] == 1

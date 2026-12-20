@@ -259,6 +259,57 @@ def _ban_repeated_ngrams(
                 next_logits[batch_index, banned_ids] = float("-inf")
 
 
+def _apply_dry_penalty(
+    next_logits: torch.Tensor,
+    generated: torch.Tensor,
+    dry_multiplier: float,
+    dry_base: float,
+    dry_allowed_length: int,
+    dry_penalty_last_n: int,
+    exempt_token_ids: set[int] | None = None,
+) -> None:
+    """Apply DRY (Don't Repeat Yourself) suffix-matching penalty.
+
+    Penalizes only tokens that would extend a repeated multi-token pattern
+    already observed in the recent context, leaving normal vocabulary intact.
+    """
+    if dry_multiplier <= 0.0 or dry_allowed_length < 1:
+        return
+    exempt = exempt_token_ids or set()
+    vocab_size = next_logits.size(-1)
+    for batch_index in range(generated.size(0)):
+        window = generated[batch_index, -max(dry_penalty_last_n, 2) :].tolist()
+        length = len(window)
+        if length < dry_allowed_length + 1:
+            continue
+        last_token = window[-1]
+        best_match_by_next: dict[int, int] = {}
+        # Scan all prior occurrences of the current final token.
+        for index in range(length - 2, -1, -1):
+            if window[index] != last_token:
+                continue
+            next_tok = window[index + 1]
+            if next_tok in exempt or not (0 <= next_tok < vocab_size):
+                continue
+            match_len = 1
+            while (
+                index - match_len >= 0
+                and length - 1 - match_len >= 0
+                and window[index - match_len] == window[length - 1 - match_len]
+                and match_len < 32
+            ):
+                match_len += 1
+            if match_len >= dry_allowed_length:
+                prev = best_match_by_next.get(next_tok, 0)
+                if match_len > prev:
+                    best_match_by_next[next_tok] = match_len
+
+        for tok, match_len in best_match_by_next.items():
+            exponent = min(match_len - dry_allowed_length, 12)
+            penalty = dry_multiplier * (dry_base**exponent)
+            next_logits[batch_index, tok] -= penalty
+
+
 def _apply_repetition_controls(
     next_logits: torch.Tensor,
     generated: torch.Tensor,
@@ -266,9 +317,14 @@ def _apply_repetition_controls(
     frequency_penalty: float = 0.0,
     presence_penalty: float = 0.0,
     no_repeat_ngram_size: int = 0,
-    repetition_window: int = 64,
+    repetition_window: int = 128,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = 128,
+    stop_token_ids: set[int] | None = None,
 ) -> torch.Tensor:
-    """Apply repetition, frequency, presence and n-gram anti-loop penalties."""
+    """Apply repetition, frequency, presence, DRY and n-gram anti-loop penalties."""
     if repetition_penalty > 1.0 or frequency_penalty > 0.0 or presence_penalty > 0.0:
         for batch_index in range(generated.size(0)):
             window = generated[batch_index, -repetition_window:]
@@ -286,6 +342,17 @@ def _apply_repetition_controls(
                 selected = selected - presence_penalty
             next_logits[batch_index, unique_tokens] = selected
 
+    if dry_multiplier > 0.0:
+        _apply_dry_penalty(
+            next_logits,
+            generated,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_penalty_last_n=dry_penalty_last_n,
+            exempt_token_ids=stop_token_ids,
+        )
+
     if no_repeat_ngram_size >= 2:
         _ban_repeated_ngrams(next_logits, generated, no_repeat_ngram_size)
     return next_logits
@@ -296,8 +363,9 @@ def _sample_next_token(
     temperature: float,
     top_k: int,
     top_p: float,
+    min_p: float = 0.0,
 ) -> torch.Tensor:
-    """Select the next token ID with greedy, top-k and/or nucleus sampling."""
+    """Select the next token ID with greedy, top-k, min-p and/or nucleus sampling."""
     if temperature <= 0:
         return torch.argmax(next_logits, dim=-1, keepdim=True)
 
@@ -311,6 +379,14 @@ def _sample_next_token(
         k = min(top_k, scaled.size(-1))
         threshold = torch.topk(scaled, k).values[:, [-1]]
         scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
+    if min_p > 0.0:
+        probs = F.softmax(scaled, dim=-1)
+        max_prob = probs.max(dim=-1, keepdim=True).values
+        keep = probs >= (min_p * max_prob)
+        # Always keep at least the single highest-probability token.
+        top_index = torch.argmax(probs, dim=-1, keepdim=True)
+        keep.scatter_(-1, top_index, True)
+        scaled = scaled.masked_fill(~keep, float("-inf"))
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_indices = torch.sort(scaled, descending=True, dim=-1)
         sorted_probs = F.softmax(sorted_logits, dim=-1)
@@ -468,19 +544,26 @@ class AtlasModel(nn.Module):
         self,
         max_new_tokens: int,
         top_p: float,
+        min_p: float,
         repetition_penalty: float,
         frequency_penalty: float,
         presence_penalty: float,
         no_repeat_ngram_size: int,
+        dry_multiplier: float,
+        dry_base: float,
     ) -> None:
         if not 0.0 <= top_p <= 1.0:
             raise ValueError("top_p must be between 0 and 1")
+        if not 0.0 <= min_p <= 1.0:
+            raise ValueError("min_p must be between 0 and 1")
         if repetition_penalty < 1.0:
             raise ValueError("repetition_penalty must be at least 1")
         if frequency_penalty < 0.0 or presence_penalty < 0.0:
             raise ValueError("frequency_penalty and presence_penalty must be non-negative")
         if no_repeat_ngram_size < 0:
             raise ValueError("no_repeat_ngram_size must be non-negative")
+        if dry_multiplier < 0.0 or dry_base < 1.0:
+            raise ValueError("dry_multiplier must be >= 0 and dry_base must be >= 1")
         if max_new_tokens < 0:
             raise ValueError("max_new_tokens cannot be negative")
 
@@ -492,10 +575,15 @@ class AtlasModel(nn.Module):
         temperature: float = 0.8,
         top_k: int = 40,
         top_p: float = 0.9,
+        min_p: float = 0.0,
         repetition_penalty: float = 1.1,
         frequency_penalty: float = 0.0,
         presence_penalty: float = 0.0,
         no_repeat_ngram_size: int = 0,
+        dry_multiplier: float = 0.0,
+        dry_base: float = 1.75,
+        dry_allowed_length: int = 2,
+        dry_penalty_last_n: int = 128,
         stop_token_ids: list[int] | None = None,
         suppress_token_ids: list[int] | None = None,
     ) -> Iterator[torch.Tensor]:
@@ -503,10 +591,13 @@ class AtlasModel(nn.Module):
         self._validate_generation_args(
             max_new_tokens,
             top_p,
+            min_p,
             repetition_penalty,
             frequency_penalty,
             presence_penalty,
             no_repeat_ngram_size,
+            dry_multiplier,
+            dry_base,
         )
         if max_new_tokens == 0:
             return
@@ -542,6 +633,11 @@ class AtlasModel(nn.Module):
                 frequency_penalty=frequency_penalty,
                 presence_penalty=presence_penalty,
                 no_repeat_ngram_size=no_repeat_ngram_size,
+                dry_multiplier=dry_multiplier,
+                dry_base=dry_base,
+                dry_allowed_length=dry_allowed_length,
+                dry_penalty_last_n=dry_penalty_last_n,
+                stop_token_ids=stop_ids,
             )
             # If anti-loop rules masked every valid token, fall back to raw logits minus suppressed.
             if not torch.isfinite(next_logits).any():
@@ -549,7 +645,7 @@ class AtlasModel(nn.Module):
                 if suppress_ids:
                     next_logits[:, suppress_ids] = float("-inf")
 
-            next_token = _sample_next_token(next_logits, temperature, top_k, top_p)
+            next_token = _sample_next_token(next_logits, temperature, top_k, top_p, min_p)
             generated = torch.cat((generated, next_token), dim=1)
             yield next_token
             if stop_ids and any(int(value) in stop_ids for value in next_token.flatten()):
@@ -563,10 +659,15 @@ class AtlasModel(nn.Module):
         temperature: float = 0.8,
         top_k: int = 40,
         top_p: float = 0.9,
+        min_p: float = 0.0,
         repetition_penalty: float = 1.1,
         frequency_penalty: float = 0.0,
         presence_penalty: float = 0.0,
         no_repeat_ngram_size: int = 0,
+        dry_multiplier: float = 0.0,
+        dry_base: float = 1.75,
+        dry_allowed_length: int = 2,
+        dry_penalty_last_n: int = 128,
         stop_token_ids: list[int] | None = None,
         suppress_token_ids: list[int] | None = None,
     ) -> torch.Tensor:
@@ -577,10 +678,15 @@ class AtlasModel(nn.Module):
                 temperature=temperature,
                 top_k=top_k,
                 top_p=top_p,
+                min_p=min_p,
                 repetition_penalty=repetition_penalty,
                 frequency_penalty=frequency_penalty,
                 presence_penalty=presence_penalty,
                 no_repeat_ngram_size=no_repeat_ngram_size,
+                dry_multiplier=dry_multiplier,
+                dry_base=dry_base,
+                dry_allowed_length=dry_allowed_length,
+                dry_penalty_last_n=dry_penalty_last_n,
                 stop_token_ids=stop_token_ids,
                 suppress_token_ids=suppress_token_ids,
             )

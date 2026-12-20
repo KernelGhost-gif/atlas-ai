@@ -89,20 +89,30 @@ def score_answers(
     }
 
 
-def repetition_metrics(answers: list[str]) -> dict[str, float]:
-    """Compute lightweight fluency and loop diagnostics over generated replies."""
+def repetition_metrics(answers: list[str]) -> dict[str, float | str]:
+    """Compute lightweight fluency, loop and cross-prompt opener diagnostics."""
     if not answers:
-        return {"avg_words": 0.0, "distinct_2": 0.0, "repeat_3gram_rate": 0.0}
+        return {
+            "avg_words": 0.0,
+            "distinct_2": 0.0,
+            "repeat_3gram_rate": 0.0,
+            "opener_diversity": 0.0,
+            "top_repeated_opener": "",
+        }
 
     total_words = 0
     total_bigrams = 0
     unique_bigrams: set[tuple[str, str]] = set()
     total_trigrams = 0
     repeated_trigrams = 0
+    opener_counts: dict[str, int] = {}
 
     for answer in answers:
         words = re.findall(r"[a-z0-9']+", answer.casefold())
         total_words += len(words)
+        if words:
+            opener = " ".join(words[:3])
+            opener_counts[opener] = opener_counts.get(opener, 0) + 1
         if len(words) >= 2:
             bigrams = list(zip(words, words[1:], strict=False))
             total_bigrams += len(bigrams)
@@ -112,12 +122,23 @@ def repetition_metrics(answers: list[str]) -> dict[str, float]:
             total_trigrams += len(trigrams)
             repeated_trigrams += len(trigrams) - len(set(trigrams))
 
+    top_opener = ""
+    if opener_counts:
+        best_opener, best_count = max(
+            opener_counts.items(),
+            key=lambda item: (item[1], item[0]),
+        )
+        if best_count > 1:
+            top_opener = f"{best_opener!r} ({best_count}/{len(answers)})"
+
     return {
         "avg_words": round(total_words / len(answers), 2),
         "distinct_2": round(len(unique_bigrams) / total_bigrams, 4) if total_bigrams else 0.0,
         "repeat_3gram_rate": (
             round(repeated_trigrams / total_trigrams, 4) if total_trigrams else 0.0
         ),
+        "opener_diversity": round(len(opener_counts) / len(answers), 4),
+        "top_repeated_opener": top_opener,
     }
 
 

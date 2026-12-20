@@ -73,12 +73,20 @@ jobs:
           pip install -e . --no-deps
           pip install "datasets==3.6.0" "huggingface_hub<1.0"
 
-      - name: Stream and filter conversation data
+      - name: Stream, filter and mix open conversation datasets
         env:
           ATLAS_EXAMPLE_LIMIT: ${{ inputs.examples || '10000' }}
         run: |
           set +e
-          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit "$ATLAS_EXAMPLE_LIMIT" --filter-quality
+          python -m atlas_ai.prepare_data \
+            --datasets "databricks/databricks-dolly-15k:$ATLAS_EXAMPLE_LIMIT" "yahma/alpaca-cleaned:$ATLAS_EXAMPLE_LIMIT" "HuggingFaceH4/ultrachat_200k:$ATLAS_EXAMPLE_LIMIT" \
+            --output data/ultrachat.jsonl \
+            --filter-quality \
+            --max-turns 4 \
+            --max-message-chars 1800 \
+            --max-opener-fraction 0.03 \
+            --max-poem-fraction 0.04 \
+            --seed 1337
           prep_status=$?
           set -e
           if [ "$prep_status" -ne 0 ]; then
@@ -107,11 +115,11 @@ jobs:
                   if not isinstance(row.get("messages"), list) or len(row["messages"]) < 2:
                       raise SystemExit(f"Invalid conversation on line {line_number}.")
                   count += 1
-          if expected and count != expected:
-              raise SystemExit(f"Expected {expected} conversations, found {count}.")
+          if expected and count < expected:
+              raise SystemExit(f"Expected at least {expected} conversations, found {count}.")
           if count == 0:
               raise SystemExit("No conversations were prepared.")
-          print(f"Validated {count:,} complete conversations.")
+          print(f"Validated {count:,} curated conversations.")
           PY
 
       - name: Download and verify published best checkpoint
@@ -237,11 +245,15 @@ jobs:
             --batch-size 8
             --learning-rate 6e-4
             --min-lr-ratio 0.1
+            --label-smoothing 0.05
+            --unlikelihood-alpha 0.5
+            --unlikelihood-window 24
             --sampling-mode balanced
             --tokenizer-max-chars 1000000
             --eval-every 1000
             --eval-steps 10
             --save-every 2000
+            --max-minutes 315
             --seed 1337
             --cpu-threads 2
             --device cpu
@@ -295,6 +307,21 @@ jobs:
           )
           PY
 
+      - name: Sample replies from best checkpoint
+        run: |
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/atlas/best \
+            --label best-dry-minp \
+            --temperature 0.65 \
+            --top-k 40 \
+            --top-p 0.9 \
+            --min-p 0.06 \
+            --repetition-penalty 1.05 \
+            --dry-multiplier 0.8 \
+            --no-repeat-ngram 4 \
+            --output artifacts/atlas/best-responses.md
+          cat artifacts/atlas/best-responses.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Validate checkpoint and summarize training
         env:
           ATLAS_EXPECTED_STEPS: ${{ inputs.steps || '75000' }}
@@ -314,9 +341,13 @@ jobs:
               raise SystemExit("Best-validation checkpoint is missing.")
 
           expected_step = int(os.environ["ATLAS_EXPECTED_STEPS"])
-          if int(checkpoint["step"]) != expected_step:
-              raise SystemExit(
-                  f"Checkpoint stopped at step {checkpoint['step']}; expected {expected_step}."
+          actual_step = int(checkpoint["step"])
+          if actual_step < 1:
+              raise SystemExit(f"Checkpoint stopped at invalid step {actual_step}.")
+          if actual_step < expected_step:
+              print(
+                  f"::notice::Training stopped cleanly at step {actual_step:,} "
+                  f"before target {expected_step:,} (time budget reached); keeping saved checkpoint."
               )
 
           records = [

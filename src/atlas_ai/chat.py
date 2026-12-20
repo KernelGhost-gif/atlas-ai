@@ -230,13 +230,18 @@ def reply(
     device: torch.device,
     history: list[dict[str, str]],
     max_new_tokens: int = 120,
-    temperature: float = 0.7,
+    temperature: float = 0.65,
     top_k: int = 40,
     top_p: float = 0.9,
-    repetition_penalty: float = 1.15,
-    frequency_penalty: float = 0.15,
+    min_p: float = 0.06,
+    repetition_penalty: float = 1.05,
+    frequency_penalty: float = 0.0,
     presence_penalty: float = 0.0,
-    no_repeat_ngram_size: int = 3,
+    no_repeat_ngram_size: int = 4,
+    dry_multiplier: float = 0.8,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_penalty_last_n: int = 128,
     default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     on_token: Callable[[str], None] | None = None,
 ) -> str:
@@ -268,10 +273,15 @@ def reply(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
+        min_p=min_p,
         repetition_penalty=repetition_penalty,
         frequency_penalty=frequency_penalty,
         presence_penalty=presence_penalty,
         no_repeat_ngram_size=no_repeat_ngram_size,
+        dry_multiplier=dry_multiplier,
+        dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_penalty_last_n=dry_penalty_last_n,
         stop_token_ids=stop_ids,
         suppress_token_ids=suppress_ids,
     ):
@@ -314,17 +324,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint", default="checkpoints/atlas")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
     parser.add_argument("--max-new-tokens", type=int, default=120)
-    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--temperature", type=float, default=0.65)
     parser.add_argument("--top-k", type=int, default=40)
     parser.add_argument("--top-p", type=float, default=0.9)
-    parser.add_argument("--repetition-penalty", type=float, default=1.15)
-    parser.add_argument("--frequency-penalty", type=float, default=0.15)
+    parser.add_argument("--min-p", type=float, default=0.06)
+    parser.add_argument("--repetition-penalty", type=float, default=1.05)
+    parser.add_argument("--frequency-penalty", type=float, default=0.0)
     parser.add_argument("--presence-penalty", type=float, default=0.0)
+    parser.add_argument(
+        "--dry-multiplier",
+        type=float,
+        default=0.8,
+        help="DRY suffix-repetition penalty strength (0 disables)",
+    )
+    parser.add_argument("--dry-base", type=float, default=1.75)
+    parser.add_argument("--dry-allowed-length", type=int, default=2)
+    parser.add_argument("--dry-penalty-last-n", type=int, default=128)
     parser.add_argument(
         "--no-repeat-ngram",
         type=int,
-        default=3,
-        help="block repeating n-grams of this length (0 disables)",
+        default=4,
+        help="block exact repeating n-grams of this length (0 disables)",
     )
     parser.add_argument(
         "--system-prompt",
@@ -437,10 +457,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             temperature,
             args.top_k,
             args.top_p,
+            args.min_p,
             args.repetition_penalty,
             args.frequency_penalty,
             args.presence_penalty,
             args.no_repeat_ngram,
+            args.dry_multiplier,
+            args.dry_base,
+            args.dry_allowed_length,
+            args.dry_penalty_last_n,
             default_system_prompt=system_prompt,
             on_token=token_cb,
         )
@@ -583,8 +608,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
             print(
                 f"Decoding: temp={temperature:g}, top_k={args.top_k}, top_p={args.top_p}, "
-                f"rep={args.repetition_penalty}, freq={args.frequency_penalty}, "
-                f"no_repeat_ngram={args.no_repeat_ngram}"
+                f"min_p={args.min_p}, rep={args.repetition_penalty}, "
+                f"dry={args.dry_multiplier}, no_repeat_ngram={args.no_repeat_ngram}"
             )
             print(
                 f"Streaming: {'on' if stream_enabled else 'off'} | "

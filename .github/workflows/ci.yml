@@ -109,10 +109,18 @@ jobs:
           pip install -e . --no-deps
           pip install "datasets==3.6.0" "huggingface_hub<1.0"
 
-      - name: Stream and filter conversation data
+      - name: Stream, filter and mix open conversation datasets
         run: |
           set +e
-          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit 10000 --filter-quality
+          python -m atlas_ai.prepare_data \
+            --datasets databricks/databricks-dolly-15k:6000 yahma/alpaca-cleaned:8000 HuggingFaceH4/ultrachat_200k:6000 \
+            --output data/atlas_corpus.jsonl \
+            --filter-quality \
+            --max-turns 4 \
+            --max-message-chars 1800 \
+            --max-opener-fraction 0.03 \
+            --max-poem-fraction 0.04 \
+            --seed 1337
           prep_status=$?
           set -e
           if [ "$prep_status" -ne 0 ]; then
@@ -122,7 +130,7 @@ jobs:
           import json
           from pathlib import Path
 
-          path = Path("data/ultrachat.jsonl")
+          path = Path("data/atlas_corpus.jsonl")
           if not path.is_file():
               raise SystemExit("Dataset preparation did not create the output file.")
           count = 0
@@ -135,18 +143,18 @@ jobs:
                   if not isinstance(row.get("messages"), list) or len(row["messages"]) < 2:
                       raise SystemExit(f"Invalid conversation on line {line_number}.")
                   count += 1
-          if count != 10000:
-              raise SystemExit(f"Expected 10000 conversations, found {count}.")
-          print(f"Validated {count:,} complete conversations.")
+          if count < 5000:
+              raise SystemExit(f"Expected at least 5000 curated conversations, found {count}.")
+          print(f"Validated {count:,} curated conversations.")
           PY
 
       - name: Train Atlas from random initialization
         run: |
           python -m atlas_ai.train \
             --architecture atlas_v2 \
-            --data data/ultrachat.jsonl \
+            --data data/atlas_corpus.jsonl \
             --output artifacts/atlas \
-            --steps 50000 \
+            --steps 35000 \
             --vocab-size 2048 \
             --block-size 256 \
             --n-embd 192 \
@@ -155,11 +163,15 @@ jobs:
             --batch-size 8 \
             --learning-rate 6e-4 \
             --min-lr-ratio 0.1 \
+            --label-smoothing 0.05 \
+            --unlikelihood-alpha 0.5 \
+            --unlikelihood-window 24 \
             --sampling-mode balanced \
             --tokenizer-max-chars 1000000 \
             --eval-every 1000 \
             --eval-steps 10 \
             --save-every 2000 \
+            --max-minutes 300 \
             --cpu-threads 2 \
             --device cpu
 
@@ -210,6 +222,25 @@ jobs:
               handle.write("\n".join(summary))
           print("\n".join(summary))
           PY
+
+      - name: Sample replies from newly trained checkpoint
+        run: |
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/atlas/best \
+            --label trained-best-dry-minp \
+            --temperature 0.65 \
+            --top-k 40 \
+            --top-p 0.9 \
+            --min-p 0.06 \
+            --repetition-penalty 1.05 \
+            --dry-multiplier 0.8 \
+            --no-repeat-ngram 4 \
+            --output artifacts/atlas/best-responses.md
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/atlas/best \
+            --label trained-best-raw-greedy \
+            --output artifacts/atlas/best-raw-responses.md
+          cat artifacts/atlas/best-responses.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload first trained checkpoint
         uses: actions/upload-artifact@v4
@@ -284,10 +315,14 @@ jobs:
             --output artifacts/latest-responses.md
           python -m atlas_ai.samples \
             --checkpoint artifacts/latest \
-            --label latest-antiloop \
-            --repetition-penalty 1.15 \
-            --frequency-penalty 0.15 \
-            --no-repeat-ngram 3 \
+            --label latest-dry-minp \
+            --temperature 0.65 \
+            --top-k 40 \
+            --top-p 0.9 \
+            --min-p 0.06 \
+            --repetition-penalty 1.05 \
+            --dry-multiplier 0.8 \
+            --no-repeat-ngram 4 \
             --output artifacts/latest-antiloop-responses.md
 
       - name: Run varied prompts against best checkpoint
@@ -298,10 +333,14 @@ jobs:
             --output artifacts/best-responses.md
           python -m atlas_ai.samples \
             --checkpoint artifacts/best \
-            --label best-validation-antiloop \
-            --repetition-penalty 1.15 \
-            --frequency-penalty 0.15 \
-            --no-repeat-ngram 3 \
+            --label best-validation-dry-minp \
+            --temperature 0.65 \
+            --top-k 40 \
+            --top-p 0.9 \
+            --min-p 0.06 \
+            --repetition-penalty 1.05 \
+            --dry-multiplier 0.8 \
+            --no-repeat-ngram 4 \
             --output artifacts/best-antiloop-responses.md
 
       - name: Add generated replies to the workflow summary
