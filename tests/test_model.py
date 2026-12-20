@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from atlas_ai.model import AtlasModel, ModelConfig
@@ -59,3 +60,125 @@ def test_causal_attention_prevents_future_token_leakage() -> None:
         future_logits, _ = model(changed_future)
 
     torch.testing.assert_close(first_logits[:, :2], future_logits[:, :2])
+
+
+def test_atlas_v2_causal_attention_and_forward_shapes() -> None:
+    torch.manual_seed(11)
+    model = AtlasModel(
+        ModelConfig(
+            vocab_size=64,
+            block_size=16,
+            n_embd=32,
+            n_layer=2,
+            n_head=4,
+            dropout=0.0,
+            architecture="atlas_v2",
+        )
+    ).eval()
+    first = torch.tensor([[1, 2, 3, 4, 5]])
+    changed_future = torch.tensor([[1, 2, 3, 19, 20]])
+    with torch.inference_mode():
+        logits_a, loss_a = model(first, first, label_smoothing=0.05)
+        logits_b, _ = model(changed_future)
+
+    assert logits_a.shape == (1, 5, 64)
+    assert loss_a is not None and torch.isfinite(loss_a)
+    torch.testing.assert_close(logits_a[:, :3], logits_b[:, :3])
+
+
+@pytest.mark.parametrize("architecture", ["atlas_v1", "atlas_v2"])
+def test_kv_cache_matches_full_forward_pass(architecture: str) -> None:
+    torch.manual_seed(42)
+    model = AtlasModel(
+        ModelConfig(
+            vocab_size=48,
+            block_size=16,
+            n_embd=16,
+            n_layer=2,
+            n_head=2,
+            dropout=0.0,
+            architecture=architecture,
+        )
+    ).eval()
+    tokens = torch.tensor([[2, 5, 7, 11, 13, 17]])
+
+    with torch.inference_mode():
+        full_logits, _ = model(tokens)
+        prefill_logits, cache = model.forward_with_cache(tokens[:, :4])
+        step1_logits, cache = model.forward_with_cache(tokens[:, 4:5], past_kvs=cache)
+        step2_logits, _ = model.forward_with_cache(tokens[:, 5:6], past_kvs=cache)
+        cached_logits = torch.cat((prefill_logits, step1_logits, step2_logits), dim=1)
+
+    torch.testing.assert_close(full_logits, cached_logits, atol=1e-5, rtol=1e-5)
+
+
+def test_generate_stream_matches_generate_and_wraps_past_block_size() -> None:
+    torch.manual_seed(5)
+    model = AtlasModel(
+        ModelConfig(
+            vocab_size=32,
+            block_size=8,
+            n_embd=16,
+            n_layer=1,
+            n_head=2,
+            dropout=0.0,
+            architecture="atlas_v2",
+        )
+    ).eval()
+    prompt = torch.tensor([[1, 2, 3, 4]])
+    direct = model.generate(prompt, max_new_tokens=10, temperature=0.0)
+    streamed = torch.cat(
+        list(model.generate_stream(prompt, max_new_tokens=10, temperature=0.0)),
+        dim=1,
+    )
+    torch.testing.assert_close(direct, streamed)
+    assert direct.shape == (1, 10)
+
+
+def test_no_repeat_ngram_blocks_degenerate_loops() -> None:
+    torch.manual_seed(1)
+    model = AtlasModel(
+        ModelConfig(
+            vocab_size=12,
+            block_size=24,
+            n_embd=16,
+            n_layer=1,
+            n_head=2,
+            dropout=0.0,
+            architecture="atlas_v2",
+        )
+    ).eval()
+    prompt = torch.tensor([[1, 2, 3, 4]])
+    out = model.generate(
+        prompt,
+        max_new_tokens=16,
+        temperature=0.0,
+        repetition_penalty=1.0,
+        no_repeat_ngram_size=3,
+    )
+    seq = torch.cat((prompt, out), dim=1)[0].tolist()
+    trigrams = [tuple(seq[i : i + 3]) for i in range(len(seq) - 2)]
+    assert len(trigrams) == len(set(trigrams))
+
+
+def test_parameter_groups_exclude_norms_biases_and_embeddings_from_decay() -> None:
+    model = AtlasModel(
+        ModelConfig(
+            vocab_size=64,
+            block_size=16,
+            n_embd=16,
+            n_layer=2,
+            n_head=2,
+            architecture="atlas_v2",
+        )
+    )
+    groups = model.parameter_groups(weight_decay=0.1)
+    assert len(groups) == 2
+    decay_ids = {id(p) for p in groups[0]["params"]}  # type: ignore[union-attr]
+    no_decay_ids = {id(p) for p in groups[1]["params"]}  # type: ignore[union-attr]
+    assert groups[0]["weight_decay"] == 0.1
+    assert groups[1]["weight_decay"] == 0.0
+    assert id(model.token_embedding.weight) in no_decay_ids
+    assert id(model.final_norm.weight) in no_decay_ids
+    assert decay_ids.isdisjoint(no_decay_ids)
+

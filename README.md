@@ -47,18 +47,19 @@ flowchart TD
 
 | Component | Implementation |
 |---|---|
-| Tokenizer | Corpus-trained byte-level BPE; no downloaded vocabulary |
-| Model | Decoder-only Transformer with causal self-attention |
-| Attention | PyTorch scaled dot-product attention with causal masking |
-| Language objective | Next-token cross-entropy |
-| Optimizer | AdamW, warm-up/cosine learning-rate schedule, gradient clipping |
-| Checkpoints | Model weights, model configuration, tokenizer merges, training step |
+| Tokenizer | Corpus-trained byte-level BPE (incremental training, space-attaching v2 pretokenizer; v1 compatible) |
+| Model | Decoder-only Transformer (`atlas_v2`: RMSNorm + RoPE + SwiGLU; legacy `atlas_v1` supported) |
+| Attention | PyTorch scaled dot-product attention with causal masking and KV-cached decoding |
+| Language objective | Next-token cross-entropy with conversation-balanced window sampling |
+| Optimizer | AdamW (excluding norms/biases/embeddings from weight decay), warm-up/cosine floor, gradient accumulation & AMP |
+| Checkpoints | Model weights, architecture config, tokenizer merges & pretokenizer, optimizer/RNG state |
 | Conversation | Explicit system, user, assistant and end-of-turn tokens |
-| Inference | Autoregressive sampling with temperature, top-k, top-p and repetition control |
+| Inference | Streaming autoregressive decoding with KV cache, temperature, top-k, top-p, repetition/frequency penalties and n-gram loop blocking |
+| Voice output | Optional offline OS text-to-speech (`--speak` via Windows SAPI, macOS `say`, Linux `espeak-ng`/`spd-say` or `pyttsx3`) |
 | Tool routing | Deterministic calculator plus optional local document retrieval |
 | Retrieval | BM25 search over Markdown, TXT and RST files with file/line citations |
 | Data analysis | Read-only CSV statistics, group-by summaries and row counts |
-| Runtime | CPU, CUDA and Apple MPS device selection |
+| Runtime | CPU, CUDA (with fp16/bf16 AMP) and Apple MPS device selection |
 | Automation | CI tests, automatic bootstrap training, manual training and persistent checkpoint release |
 
 ## Quick start
@@ -153,10 +154,12 @@ For a multi-step comparison, Atlas creates a separate search step for each topic
 ### 5. Talk to Atlas
 
 ```bash
-python -m atlas_ai.chat --checkpoint checkpoints/atlas
+python -m atlas_ai.chat --checkpoint checkpoints/atlas --stream --speak
 ```
 
-Type a message and press Enter. Use `/reset` to clear the context and `/exit` to leave. Sampling is controlled with `--temperature`, `--top-k`, `--top-p` and `--repetition-penalty`.
+Type a message and press Enter. Use `/help` to list interactive commands (`/speak on|off`, `/stream on|off`, `/temp <value>`, `/info`, `/save <file>`, `/reset`, `/exit`). Sampling and anti-loop controls are configured with `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, `--frequency-penalty` and `--no-repeat-ngram`.
+
+Offline voice output (`--speak`) works without network access or API keys using Windows SAPI (`System.Speech`), macOS `say`, Linux `espeak-ng`/`espeak`/`spd-say`, or optional `pyttsx3`. Text is cleaned (stripping code fences, Markdown and citation tags) and passed safely via stdin.
 
 You can also generate a single reply from a prompt:
 

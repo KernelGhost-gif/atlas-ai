@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from atlas_ai.evaluate import BENCHMARK, DEFAULT_MINIMUM_PASSES, score_answers
+from atlas_ai.evaluate import (
+    BENCHMARK,
+    DEFAULT_MINIMUM_PASSES,
+    repetition_metrics,
+    score_answers,
+)
 
 
 def test_benchmark_passes_when_all_expected_answers_are_present() -> None:
@@ -81,3 +86,12 @@ def test_benchmark_can_be_run_without_a_promotion_threshold() -> None:
 
     assert report["passed"] == 0
     assert report["promotion_eligible"] is True
+
+
+def test_repetition_metrics_detects_loops_vs_diverse_text() -> None:
+    looping = repetition_metrics(["atomic atomic atomic atomic atomic atomic"])
+    diverse = repetition_metrics(["The quick brown fox jumps over a lazy dog."])
+    assert looping["repeat_3gram_rate"] > 0.5
+    assert diverse["repeat_3gram_rate"] == 0.0
+    assert diverse["distinct_2"] == 1.0
+

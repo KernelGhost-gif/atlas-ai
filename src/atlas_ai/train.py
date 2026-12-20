@@ -7,15 +7,17 @@ import hashlib
 import json
 import math
 import random
+import time
 from collections import deque
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from atlas_ai.data import load_training_texts
-from atlas_ai.model import AtlasModel, ModelConfig
+from atlas_ai.data import DEFAULT_SYSTEM_PROMPT, load_training_texts
+from atlas_ai.model import SUPPORTED_ARCHITECTURES, AtlasModel, ModelConfig
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
 CURRENT_LOSS_MODE = "assistant_context_windows_v3"
@@ -43,17 +45,28 @@ def select_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
+def _select_precision(requested: str, device: torch.device) -> str:
+    if device.type != "cuda":
+        return "fp32"
+    if requested == "auto":
+        major, _ = torch.cuda.get_device_capability(device)
+        if major >= 8 and torch.cuda.is_bf16_supported():
+            return "bf16"
+        return "fp32"
+    if requested == "bf16" and not torch.cuda.is_bf16_supported():
+        return "fp16"
+    return requested
+
+
 def split_texts(
     texts: list[str],
     validation_fraction: float,
     seed: int,
 ) -> tuple[list[str], list[str]]:
-    if not 0.0 <= validation_fraction < 0.5:
-        raise ValueError("validation_fraction must be in [0, 0.5)")
-    if len(texts) < 2:
-        raise ValueError("At least two conversations are required for a held-out validation set.")
     if not 0.0 < validation_fraction < 0.5:
         raise ValueError("validation_fraction must be greater than 0 and less than 0.5.")
+    if len(texts) < 2:
+        raise ValueError("At least two conversations are required for a held-out validation set.")
     indices = list(range(len(texts)))
     random.Random(seed).shuffle(indices)
     validation_count = max(1, round(len(texts) * validation_fraction))
@@ -166,11 +179,16 @@ def encode_training_corpus(
     texts: list[str],
     tokenizer: BPETokenizer,
     block_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_groups: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[tuple[int, int]]]
+):
     """Encode each conversation separately and build response-aligned windows."""
     token_parts: list[torch.Tensor] = []
     mask_parts: list[torch.Tensor] = []
     window_starts: list[int] = []
+    groups: list[tuple[int, int]] = []
     offset = 0
 
     for text in texts:
@@ -181,9 +199,7 @@ def encode_training_corpus(
         assistant_mask = assistant_target_mask(tokens)
         if len(token_ids) <= block_size + 1:
             padding_count = block_size + 2 - len(token_ids)
-            token_ids.extend(
-                [SPECIAL_TO_ID["<|pad|>"]] * padding_count
-            )
+            token_ids.extend([SPECIAL_TO_ID["<|pad|>"]] * padding_count)
             tokens = torch.tensor(token_ids, dtype=torch.long)
             assistant_mask = torch.cat(
                 (
@@ -198,17 +214,41 @@ def encode_training_corpus(
         )
         token_parts.append(tokens)
         mask_parts.append(assistant_mask)
-        window_starts.extend(offset + start for start in local_starts)
+        if local_starts:
+            group_begin = len(window_starts)
+            window_starts.extend(offset + start for start in local_starts)
+            groups.append((group_begin, len(window_starts)))
         offset += len(token_ids)
 
     if not token_parts:
         raise ValueError("No tokens were produced by the training corpus.")
 
-    return (
-        torch.cat(token_parts),
-        torch.cat(mask_parts),
-        torch.tensor(window_starts, dtype=torch.long),
-    )
+    data_tensor = torch.cat(token_parts)
+    mask_tensor = torch.cat(mask_parts)
+    starts_tensor = torch.tensor(window_starts, dtype=torch.long)
+    if return_groups:
+        return data_tensor, mask_tensor, starts_tensor, groups
+    return data_tensor, mask_tensor, starts_tensor
+
+
+def sample_window_starts(
+    valid_starts: torch.Tensor,
+    batch_size: int,
+    *,
+    conversation_groups: list[tuple[int, int]] | None = None,
+    sampling_mode: str = "balanced",
+) -> torch.Tensor:
+    """Sample training windows either uniformly per conversation or per window."""
+    if valid_starts.numel() == 0:
+        raise RuntimeError("No assistant-aligned windows are available.")
+    if sampling_mode == "balanced" and conversation_groups:
+        group_indices = torch.randint(len(conversation_groups), (batch_size,)).tolist()
+        picked = [
+            int(torch.randint(lo, hi, (1,)).item())
+            for lo, hi in (conversation_groups[idx] for idx in group_indices)
+        ]
+        return valid_starts[torch.tensor(picked, dtype=torch.long)]
+    return valid_starts[torch.randint(valid_starts.numel(), (batch_size,))]
 
 
 def fingerprint_texts(texts: list[str]) -> str:
@@ -276,6 +316,7 @@ def save_checkpoint(
     validation_fingerprint: str,
     best_val_loss: float,
     args: argparse.Namespace,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> None:
     output.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -290,6 +331,7 @@ def save_checkpoint(
         "optimizer_state": optimizer.state_dict(),
         "dataset_fingerprint": dataset_fingerprint,
         "best_val_loss": best_val_loss,
+        "system_prompt": system_prompt,
         "training_args": vars(args),
         "python_rng_state": random.getstate(),
         "torch_rng_state": torch.get_rng_state(),
@@ -319,6 +361,20 @@ def _restore_rng_state(checkpoint: dict[str, Any]) -> None:
         )
 
 
+def _compute_lr(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    peak_lr: float,
+    min_lr_ratio: float,
+) -> float:
+    if step <= warmup_steps:
+        return peak_lr * step / warmup_steps
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
+    return peak_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
+
+
 def train(args: argparse.Namespace) -> Path:
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -327,8 +383,30 @@ def train(args: argparse.Namespace) -> Path:
     device = select_device(args.device)
     if device.type == "cpu":
         torch.set_num_threads(max(1, args.cpu_threads))
+    precision = _select_precision(getattr(args, "precision", "auto"), device)
+    amp_dtype = (
+        torch.bfloat16
+        if precision == "bf16"
+        else torch.float16
+        if precision == "fp16"
+        else None
+    )
+    use_scaler = precision == "fp16" and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
-    texts = load_training_texts(args.data, limit=args.max_examples or None)
+    system_prompt = getattr(args, "system_prompt", None) or DEFAULT_SYSTEM_PROMPT
+    grad_accum_steps = max(1, int(getattr(args, "grad_accum_steps", 1)))
+    min_lr_ratio = float(getattr(args, "min_lr_ratio", 0.1))
+    label_smoothing = float(getattr(args, "label_smoothing", 0.0))
+    sampling_mode = getattr(args, "sampling_mode", "balanced")
+    context_loss_weight = float(getattr(args, "context_loss_weight", 0.0))
+    requested_arch = getattr(args, "architecture", "atlas_v2")
+
+    texts = load_training_texts(
+        args.data,
+        limit=args.max_examples or None,
+        system_prompt=system_prompt,
+    )
     dataset_fingerprint = fingerprint_texts(texts)
     train_texts, val_texts = split_texts(texts, args.val_fraction, args.seed)
     print(
@@ -356,9 +434,7 @@ def train(args: argparse.Namespace) -> Path:
             raise ValueError("Unsupported resume checkpoint format.")
         previous_loss_mode = resume_payload.get("loss_mode")
         if previous_loss_mode not in SUPPORTED_RESUME_LOSS_MODES:
-            raise ValueError(
-                "This checkpoint uses an unsupported training objective."
-            )
+            raise ValueError("This checkpoint uses an unsupported training objective.")
         objective_changed = previous_loss_mode != CURRENT_LOSS_MODE
         previous_validation_mode = resume_payload.get("validation_mode")
         previous_validation_fingerprint = resume_payload.get("validation_fingerprint")
@@ -372,19 +448,28 @@ def train(args: argparse.Namespace) -> Path:
         if not isinstance(tokenizer_payload, dict):
             raise ValueError("This checkpoint predates resumable Atlas training.")
         tokenizer = BPETokenizer.from_dict(tokenizer_payload)
+        saved_arch = resume_payload.get("model_config", {}).get("architecture", "atlas_v1")
+        if "architecture" not in resume_payload.get("model_config", {}):
+            requested_arch = "atlas_v1"
+        else:
+            requested_arch = saved_arch
     else:
-        tokenizer = BPETokenizer().fit(
+        tokenizer = BPETokenizer(pretokenizer="v2").fit(
             train_texts,
             vocab_size=args.vocab_size,
             min_frequency=args.min_frequency,
             max_chars=args.tokenizer_max_chars,
         )
-    print(f"Tokenizer vocabulary: {tokenizer.vocab_size:,} tokens.")
+    print(
+        f"Tokenizer vocabulary: {tokenizer.vocab_size:,} tokens "
+        f"(pretokenizer={tokenizer.pretokenizer})."
+    )
 
-    train_data, train_assistant_mask, train_windows = encode_training_corpus(
+    train_data, train_assistant_mask, train_windows, train_groups = encode_training_corpus(
         train_texts,
         tokenizer,
         args.block_size,
+        return_groups=True,
     )
     val_data, val_assistant_mask, val_windows = encode_training_corpus(
         val_texts,
@@ -394,21 +479,23 @@ def train(args: argparse.Namespace) -> Path:
     if args.max_tokens:
         train_data = train_data[: args.max_tokens]
         train_assistant_mask = train_assistant_mask[: args.max_tokens]
-        train_windows = train_windows[
-            train_windows + args.block_size + 1 <= len(train_data)
+        valid_mask = train_windows + args.block_size + 1 <= len(train_data)
+        train_windows = train_windows[valid_mask]
+        limit_idx = int(train_windows.numel())
+        train_groups = [
+            (lo, min(hi, limit_idx))
+            for lo, hi in train_groups
+            if lo < limit_idx
         ]
         validation_limit = max(args.block_size + 2, args.max_tokens // 50)
         val_data = val_data[:validation_limit]
         val_assistant_mask = val_assistant_mask[:validation_limit]
-        val_windows = val_windows[
-            val_windows + args.block_size + 1 <= len(val_data)
-        ]
+        val_windows = val_windows[val_windows + args.block_size + 1 <= len(val_data)]
+
     if len(train_data) <= args.block_size + 1:
         raise ValueError("The training corpus is too small for this block size.")
     if len(val_data) <= args.block_size + 1:
-        raise ValueError(
-            "The validation corpus is too small. Add examples or reduce block size."
-        )
+        raise ValueError("The validation corpus is too small. Add examples or reduce block size.")
     train_supervised = int(train_assistant_mask.sum().item())
     val_supervised = int(val_assistant_mask.sum().item())
     if train_supervised == 0 or val_supervised == 0:
@@ -421,7 +508,8 @@ def train(args: argparse.Namespace) -> Path:
     print(
         f"Encoded tokens: {len(train_data):,} train / {len(val_data):,} validation; "
         f"assistant targets: {train_supervised:,} train / {val_supervised:,} validation; "
-        f"response windows: {train_windows.numel():,} train / {val_windows.numel():,} validation."
+        f"response windows: {train_windows.numel():,} train / {val_windows.numel():,} validation; "
+        f"sampling={sampling_mode}."
     )
     validation_eval_windows = select_validation_windows(
         val_windows,
@@ -435,8 +523,7 @@ def train(args: argparse.Namespace) -> Path:
         args,
     )
     validation_changed = (
-        validation_changed
-        or previous_validation_fingerprint != validation_fingerprint
+        validation_changed or previous_validation_fingerprint != validation_fingerprint
     )
     print(
         f"Fixed validation sample: {validation_eval_windows.numel():,} windows "
@@ -450,12 +537,12 @@ def train(args: argparse.Namespace) -> Path:
         n_layer=args.n_layer,
         n_head=args.n_head,
         dropout=args.dropout,
+        architecture=requested_arch,
     )
     model = AtlasModel(config).to(device)
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        model.parameter_groups(args.weight_decay),
         lr=args.learning_rate,
-        weight_decay=args.weight_decay,
         betas=(0.9, 0.95),
     )
     start_step = 0
@@ -466,16 +553,26 @@ def train(args: argparse.Namespace) -> Path:
         if saved_config != config:
             raise ValueError(
                 "Model settings do not match the resume checkpoint. "
-                "Keep vocabulary, block size, width, depth, heads and dropout unchanged."
+                "Keep vocabulary, block size, width, depth, heads, architecture "
+                "and dropout unchanged."
             )
         model.load_state_dict(resume_payload["model_state"])
         if "optimizer_state" not in resume_payload:
             raise ValueError("Resume checkpoint does not contain optimizer state.")
-        optimizer.load_state_dict(resume_payload["optimizer_state"])
+        try:
+            optimizer.load_state_dict(resume_payload["optimizer_state"])
+        except ValueError:
+            # Older checkpoints used a single AdamW parameter group; rebuild cleanly.
+            optimizer = torch.optim.AdamW(
+                model.parameters(),
+                lr=args.learning_rate,
+                weight_decay=args.weight_decay,
+                betas=(0.9, 0.95),
+            )
+            optimizer.load_state_dict(resume_payload["optimizer_state"])
         start_step = int(resume_payload.get("step", 0))
         best_val_loss = float(resume_payload.get("best_val_loss", float("inf")))
         if objective_changed or validation_changed:
-            # Prior scores use a different target or validation-window policy.
             best_val_loss = float("inf")
         _restore_rng_state(resume_payload)
         if start_step >= args.steps:
@@ -484,48 +581,53 @@ def train(args: argparse.Namespace) -> Path:
             )
         print(f"Resuming from step {start_step:,}.")
 
-    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    parameter_count = model.count_parameters()
+    non_emb_params = model.count_parameters(non_embedding=True)
+    effective_batch = args.batch_size * grad_accum_steps
     print(
-        f"Atlas parameters: {parameter_count:,} on {device}. "
-        f"Starting at step {start_step:,}; no pretrained weights are loaded."
+        f"Atlas ({config.architecture}) parameters: {parameter_count:,} "
+        f"({non_emb_params:,} non-embedding) on {device} [{precision}], "
+        f"effective batch={effective_batch}. Starting at step {start_step:,}."
     )
+
+    pad_id = SPECIAL_TO_ID["<|pad|>"]
 
     def get_batch(
         source: torch.Tensor,
         assistant_mask: torch.Tensor,
         valid_starts: torch.Tensor,
         selected_starts: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if valid_starts.numel() == 0:
-            raise RuntimeError("No assistant-aligned windows are available.")
+        groups: list[tuple[int, int]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if selected_starts is None:
-            selected = valid_starts[
-                torch.randint(valid_starts.numel(), (args.batch_size,))
-            ]
+            selected = sample_window_starts(
+                valid_starts,
+                args.batch_size,
+                conversation_groups=groups,
+                sampling_mode=sampling_mode,
+            )
         else:
             if selected_starts.numel() == 0:
                 raise RuntimeError("An explicit batch must contain at least one window.")
             selected = selected_starts
         starts = selected.tolist()
-        x = torch.stack(
-            [source[start : start + args.block_size] for start in starts]
-        )
-        y = torch.stack(
-            [
-                source[start + 1 : start + args.block_size + 1]
-                for start in starts
-            ]
+        x = torch.stack([source[start : start + args.block_size] for start in starts])
+        raw_y = torch.stack(
+            [source[start + 1 : start + args.block_size + 1] for start in starts]
         )
         target_mask = torch.stack(
-            [
-                assistant_mask[start + 1 : start + args.block_size + 1]
-                for start in starts
-            ]
+            [assistant_mask[start + 1 : start + args.block_size + 1] for start in starts]
         )
         if not target_mask.any():
             raise RuntimeError("A sampled response-aligned window has no assistant targets.")
-        y = y.masked_fill(~target_mask, -100)
-        return x.to(device), y.to(device)
+        y_assistant = raw_y.masked_fill(~target_mask, -100)
+        y_all = raw_y.masked_fill(raw_y == pad_id, -100)
+        return x.to(device), y_assistant.to(device), y_all.to(device)
+
+    def autocast_ctx():
+        if amp_dtype is not None:
+            return torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
+        return nullcontext()
 
     def estimate_loss() -> float:
         model.eval()
@@ -533,16 +635,15 @@ def train(args: argparse.Namespace) -> Path:
         supervised_tokens = 0
         with torch.inference_mode():
             for offset in range(0, validation_eval_windows.numel(), args.batch_size):
-                batch_starts = validation_eval_windows[
-                    offset : offset + args.batch_size
-                ]
-                xb, yb = get_batch(
+                batch_starts = validation_eval_windows[offset : offset + args.batch_size]
+                xb, yb, _ = get_batch(
                     val_data,
                     val_assistant_mask,
                     val_windows,
                     selected_starts=batch_starts,
                 )
-                _, loss = model(xb, yb)
+                with autocast_ctx():
+                    _, loss = model(xb, yb)
                 assert loss is not None
                 batch_token_count = int((yb != -100).sum().item())
                 weighted_loss += float(loss.item()) * batch_token_count
@@ -570,9 +671,7 @@ def train(args: argparse.Namespace) -> Path:
         previous_metrics = output / f"training_metrics_{archive_label}.jsonl"
         suffix = 1
         while previous_metrics.exists():
-            previous_metrics = output / (
-                f"training_metrics_{archive_label}_{suffix}.jsonl"
-            )
+            previous_metrics = output / f"training_metrics_{archive_label}_{suffix}.jsonl"
             suffix += 1
         metrics_path.replace(previous_metrics)
 
@@ -588,6 +687,7 @@ def train(args: argparse.Namespace) -> Path:
             validation_fingerprint,
             best_val_loss,
             args,
+            system_prompt=system_prompt,
         )
 
     if (
@@ -607,33 +707,57 @@ def train(args: argparse.Namespace) -> Path:
             "validation_fingerprint": validation_fingerprint,
             "resumed_baseline": True,
         }
-        metrics_path.write_text(
-            json.dumps(baseline) + "\n",
-            encoding="utf-8",
-        )
+        metrics_path.write_text(json.dumps(baseline) + "\n", encoding="utf-8")
+
     recent_losses: deque[float] = deque(maxlen=100)
     warmup_steps = max(1, min(args.steps // 20, 1000))
+    run_start = time.perf_counter()
+    tokens_processed = 0
 
     model.train()
     for step in range(start_step + 1, args.steps + 1):
-        if step <= warmup_steps:
-            learning_rate = args.learning_rate * step / warmup_steps
-        else:
-            progress = (step - warmup_steps) / max(1, args.steps - warmup_steps)
-            learning_rate = args.learning_rate * 0.5 * (
-                1.0 + math.cos(math.pi * min(progress, 1.0))
-            )
+        learning_rate = _compute_lr(
+            step, args.steps, warmup_steps, args.learning_rate, min_lr_ratio
+        )
         for group in optimizer.param_groups:
             group["lr"] = learning_rate
 
-        xb, yb = get_batch(train_data, train_assistant_mask, train_windows)
-        _, loss = model(xb, yb)
-        assert loss is not None
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        step_loss = 0.0
+        for _ in range(grad_accum_steps):
+            xb, yb, y_all = get_batch(
+                train_data,
+                train_assistant_mask,
+                train_windows,
+                groups=train_groups,
+            )
+            tokens_processed += int(xb.numel())
+            with autocast_ctx():
+                if context_loss_weight > 0.0:
+                    logits, assistant_loss = model(
+                        xb, yb, label_smoothing=label_smoothing
+                    )
+                    ctx_loss = torch.nn.functional.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)),
+                        y_all.reshape(-1),
+                        ignore_index=-100,
+                        label_smoothing=label_smoothing,
+                    )
+                    assert assistant_loss is not None
+                    loss = assistant_loss + context_loss_weight * ctx_loss
+                else:
+                    _, loss = model(xb, yb, label_smoothing=label_smoothing)
+                assert loss is not None
+                scaled_loss = loss / grad_accum_steps
+            scaler.scale(scaled_loss).backward()
+            step_loss += float(loss.item()) / grad_accum_steps
+
+        if use_scaler:
+            scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-        optimizer.step()
-        recent_losses.append(float(loss.item()))
+        scaler.step(optimizer)
+        scaler.update()
+        recent_losses.append(step_loss)
 
         should_evaluate = (
             step == start_step + 1
@@ -643,11 +767,15 @@ def train(args: argparse.Namespace) -> Path:
         if should_evaluate:
             train_loss = sum(recent_losses) / len(recent_losses)
             validation_loss = estimate_loss()
+            elapsed = max(time.perf_counter() - run_start, 1e-6)
+            tok_per_sec = tokens_processed / elapsed
             record = {
                 "step": step,
                 "train_loss": train_loss,
                 "validation_loss": validation_loss,
                 "learning_rate": learning_rate,
+                "tokens_per_sec": round(tok_per_sec, 1),
+                "architecture": config.architecture,
                 "loss_mode": CURRENT_LOSS_MODE,
                 "validation_mode": CURRENT_VALIDATION_MODE,
                 "validation_fingerprint": validation_fingerprint,
@@ -659,7 +787,7 @@ def train(args: argparse.Namespace) -> Path:
             print(
                 f"step {step:>7}/{args.steps} | "
                 f"train {train_loss:.4f} | val {validation_loss:.4f} | "
-                f"lr {learning_rate:.2e}"
+                f"lr {learning_rate:.2e} | {tok_per_sec:,.0f} tok/s"
             )
             if validation_loss < best_val_loss:
                 best_val_loss = validation_loss
@@ -673,6 +801,7 @@ def train(args: argparse.Namespace) -> Path:
                     validation_fingerprint,
                     best_val_loss,
                     args,
+                    system_prompt=system_prompt,
                 )
 
         if step % args.save_every == 0 or step == args.steps:
@@ -686,6 +815,7 @@ def train(args: argparse.Namespace) -> Path:
                 validation_fingerprint,
                 best_val_loss,
                 args,
+                system_prompt=system_prompt,
             )
             print(f"Saved resumable checkpoint at step {step:,}.")
 
@@ -701,20 +831,47 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="resume from an Atlas checkpoint folder",
     )
+    parser.add_argument(
+        "--architecture",
+        choices=list(SUPPORTED_ARCHITECTURES),
+        default="atlas_v2",
+        help="Transformer architecture (atlas_v2 uses RoPE + RMSNorm + SwiGLU)",
+    )
     parser.add_argument("--steps", type=int, default=50_000)
     parser.add_argument("--max-examples", type=int, default=0)
     parser.add_argument("--max-tokens", type=int, default=0)
     parser.add_argument("--tokenizer-max-chars", type=int, default=1_000_000)
-    parser.add_argument("--vocab-size", type=int, default=1024)
+    parser.add_argument("--vocab-size", type=int, default=2048)
     parser.add_argument("--min-frequency", type=int, default=2)
-    parser.add_argument("--block-size", type=int, default=192)
+    parser.add_argument("--block-size", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--n-embd", type=int, default=160)
+    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--n-embd", type=int, default=192)
     parser.add_argument("--n-layer", type=int, default=4)
     parser.add_argument("--n-head", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--learning-rate", type=float, default=6e-4)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--label-smoothing", type=float, default=0.0)
+    parser.add_argument(
+        "--context-loss-weight",
+        type=float,
+        default=0.0,
+        help="optional weight for auxiliary full-sequence language-modeling loss",
+    )
+    parser.add_argument(
+        "--sampling-mode",
+        choices=["balanced", "uniform"],
+        default="balanced",
+        help="balanced samples conversations equally; uniform weights by window count",
+    )
+    parser.add_argument(
+        "--precision",
+        choices=["auto", "fp32", "bf16", "fp16"],
+        default="auto",
+    )
+    parser.add_argument("--system-prompt", default=None)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--val-fraction", type=float, default=0.02)
     parser.add_argument("--eval-every", type=int, default=1000)
@@ -728,10 +885,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    if args.steps < 1 or args.batch_size < 1:
-        raise SystemExit("--steps and --batch-size must be positive.")
+    if args.steps < 1 or args.batch_size < 1 or args.grad_accum_steps < 1:
+        raise SystemExit("--steps, --batch-size and --grad-accum-steps must be positive.")
     if args.eval_every < 1 or args.eval_steps < 1 or args.save_every < 1:
         raise SystemExit("--eval-every, --eval-steps and --save-every must be positive.")
+    if not 0.0 <= args.min_lr_ratio <= 1.0:
+        raise SystemExit("--min-lr-ratio must be between 0 and 1.")
+    if not 0.0 <= args.label_smoothing < 1.0:
+        raise SystemExit("--label-smoothing must be in [0, 1).")
+    if args.context_loss_weight < 0.0:
+        raise SystemExit("--context-loss-weight must be non-negative.")
     train(args)
 
 

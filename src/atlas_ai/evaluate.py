@@ -89,10 +89,44 @@ def score_answers(
     }
 
 
+def repetition_metrics(answers: list[str]) -> dict[str, float]:
+    """Compute lightweight fluency and loop diagnostics over generated replies."""
+    if not answers:
+        return {"avg_words": 0.0, "distinct_2": 0.0, "repeat_3gram_rate": 0.0}
+
+    total_words = 0
+    total_bigrams = 0
+    unique_bigrams: set[tuple[str, str]] = set()
+    total_trigrams = 0
+    repeated_trigrams = 0
+
+    for answer in answers:
+        words = re.findall(r"[a-z0-9']+", answer.casefold())
+        total_words += len(words)
+        if len(words) >= 2:
+            bigrams = list(zip(words, words[1:], strict=False))
+            total_bigrams += len(bigrams)
+            unique_bigrams.update(bigrams)
+        if len(words) >= 3:
+            trigrams = list(zip(words, words[1:], words[2:], strict=False))
+            total_trigrams += len(trigrams)
+            repeated_trigrams += len(trigrams) - len(set(trigrams))
+
+    return {
+        "avg_words": round(total_words / len(answers), 2),
+        "distinct_2": round(len(unique_bigrams) / total_bigrams, 4) if total_bigrams else 0.0,
+        "repeat_3gram_rate": (
+            round(repeated_trigrams / total_trigrams, 4) if total_trigrams else 0.0
+        ),
+    }
+
+
 def evaluate_checkpoint(
     checkpoint: str | Path,
     max_new_tokens: int = 48,
     minimum_passes: int = DEFAULT_MINIMUM_PASSES,
+    repetition_penalty: float = 1.0,
+    no_repeat_ngram_size: int = 0,
 ) -> dict[str, Any]:
     """Run the benchmark with greedy decoding so repeated runs are comparable."""
     if max_new_tokens < 1:
@@ -110,13 +144,19 @@ def evaluate_checkpoint(
             temperature=0.0,
             top_k=0,
             top_p=1.0,
-            repetition_penalty=1.0,
+            repetition_penalty=repetition_penalty,
+            frequency_penalty=0.0,
+            no_repeat_ngram_size=no_repeat_ngram_size,
         )
 
     report = score_answers(answers, minimum_passes=minimum_passes)
     report["checkpoint_step"] = step
+    report["architecture"] = model.config.architecture
     report["decoding"] = "greedy"
     report["max_new_tokens"] = max_new_tokens
+    report["repetition_penalty"] = repetition_penalty
+    report["no_repeat_ngram_size"] = no_repeat_ngram_size
+    report["fluency"] = repetition_metrics(list(answers.values()))
     return report
 
 
@@ -137,6 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MINIMUM_PASSES,
         help="Minimum passed tasks required before a candidate can be promoted.",
     )
+    parser.add_argument("--repetition-penalty", type=float, default=1.0)
+    parser.add_argument("--no-repeat-ngram", type=int, default=0)
     return parser
 
 
@@ -146,6 +188,8 @@ def main(argv: list[str] | None = None) -> None:
         args.checkpoint,
         max_new_tokens=args.max_new_tokens,
         minimum_passes=args.minimum_passes,
+        repetition_penalty=args.repetition_penalty,
+        no_repeat_ngram_size=args.no_repeat_ngram,
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

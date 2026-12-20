@@ -109,10 +109,10 @@ jobs:
           pip install -e . --no-deps
           pip install "datasets==3.6.0" "huggingface_hub<1.0"
 
-      - name: Stream conversation data
+      - name: Stream and filter conversation data
         run: |
           set +e
-          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit 10000
+          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit 10000 --filter-quality
           prep_status=$?
           set -e
           if [ "$prep_status" -ne 0 ]; then
@@ -143,15 +143,19 @@ jobs:
       - name: Train Atlas from random initialization
         run: |
           python -m atlas_ai.train \
+            --architecture atlas_v2 \
             --data data/ultrachat.jsonl \
             --output artifacts/atlas \
             --steps 50000 \
-            --vocab-size 1024 \
-            --block-size 192 \
-            --n-embd 160 \
+            --vocab-size 2048 \
+            --block-size 256 \
+            --n-embd 192 \
             --n-layer 4 \
             --n-head 4 \
             --batch-size 8 \
+            --learning-rate 6e-4 \
+            --min-lr-ratio 0.1 \
+            --sampling-mode balanced \
             --tokenizer-max-chars 1000000 \
             --eval-every 1000 \
             --eval-steps 10 \
@@ -276,18 +280,36 @@ jobs:
         run: |
           python -m atlas_ai.samples \
             --checkpoint artifacts/latest \
-            --label latest \
+            --label latest-raw-greedy \
             --output artifacts/latest-responses.md
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/latest \
+            --label latest-antiloop \
+            --repetition-penalty 1.15 \
+            --frequency-penalty 0.15 \
+            --no-repeat-ngram 3 \
+            --output artifacts/latest-antiloop-responses.md
 
       - name: Run varied prompts against best checkpoint
         run: |
           python -m atlas_ai.samples \
             --checkpoint artifacts/best \
-            --label best-validation \
+            --label best-validation-raw-greedy \
             --output artifacts/best-responses.md
+          python -m atlas_ai.samples \
+            --checkpoint artifacts/best \
+            --label best-validation-antiloop \
+            --repetition-penalty 1.15 \
+            --frequency-penalty 0.15 \
+            --no-repeat-ngram 3 \
+            --output artifacts/best-antiloop-responses.md
 
       - name: Add generated replies to the workflow summary
         run: |
+          cat artifacts/latest-antiloop-responses.md >> "$GITHUB_STEP_SUMMARY"
+          printf '\n\n---\n\n' >> "$GITHUB_STEP_SUMMARY"
+          cat artifacts/best-antiloop-responses.md >> "$GITHUB_STEP_SUMMARY"
+          printf '\n\n---\n\n' >> "$GITHUB_STEP_SUMMARY"
           cat artifacts/latest-responses.md >> "$GITHUB_STEP_SUMMARY"
           printf '\n\n---\n\n' >> "$GITHUB_STEP_SUMMARY"
           cat artifacts/best-responses.md >> "$GITHUB_STEP_SUMMARY"

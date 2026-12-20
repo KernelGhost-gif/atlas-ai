@@ -571,3 +571,48 @@ def test_plain_text_corpora_create_assistant_targets_and_short_windows(tmp_path)
     assert len(tokens) >= 4 * 194
     for start in starts.tolist():
         assert mask[start + 1 : start + 193].any()
+
+
+def test_balanced_sampling_gives_short_conversations_equal_chance() -> None:
+    from atlas_ai.train import sample_window_starts
+
+    # Conversation 0 has 1 window; conversation 1 has 99 windows.
+    valid_starts = torch.arange(100, dtype=torch.long)
+    groups = [(0, 1), (1, 100)]
+    torch.manual_seed(0)
+    picks = sample_window_starts(
+        valid_starts,
+        batch_size=1000,
+        conversation_groups=groups,
+        sampling_mode="balanced",
+    )
+    short_hits = int((picks == 0).sum().item())
+    # Balanced sampling targets ~500; allow wide variance bounds.
+    assert 350 <= short_hits <= 650
+
+
+def test_atlas_v2_training_and_streaming_reply(tmp_path) -> None:
+    data_path = tmp_path / "tiny.jsonl"
+    _write_tiny_corpus(data_path)
+    checkpoint_dir = tmp_path / "checkpoint_v2"
+
+    train(_tiny_args(data_path, checkpoint_dir, 2, ["--architecture", "atlas_v2"]))
+    model, tokenizer, device, step = load_checkpoint(checkpoint_dir, "cpu")
+    assert model.config.architecture == "atlas_v2"
+    assert step == 2
+
+    chunks: list[str] = []
+    answer = reply(
+        model,
+        tokenizer,
+        device,
+        [{"role": "user", "content": "Hello Atlas"}],
+        max_new_tokens=6,
+        temperature=0.0,
+        top_k=0,
+        no_repeat_ngram_size=3,
+        on_token=chunks.append,
+    )
+    assert isinstance(answer, str)
+    assert "".join(chunks).strip() == answer
+

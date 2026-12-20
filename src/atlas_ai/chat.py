@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import re
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import torch
@@ -15,6 +17,8 @@ from atlas_ai.coding import CodeWorkspace
 from atlas_ai.data import DEFAULT_SYSTEM_PROMPT
 from atlas_ai.knowledge import KnowledgeBase
 from atlas_ai.model import AtlasModel, ModelConfig
+from atlas_ai.speech import SUPPORTED_BACKENDS as SPEECH_BACKENDS
+from atlas_ai.speech import SpeechEngine
 from atlas_ai.tables import TableCatalog
 from atlas_ai.tokenizer import SPECIAL_TO_ID, SPECIAL_TOKENS, BPETokenizer
 from atlas_ai.train import select_device
@@ -56,13 +60,16 @@ def load_checkpoint(
     return model, tokenizer, device, int(checkpoint.get("step", 0))
 
 
-def make_prompt(history: list[dict[str, str]]) -> str:
+def make_prompt(
+    history: list[dict[str, str]],
+    default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+) -> str:
     system_messages = [
         message.get("content", "").strip()
         for message in history
         if message.get("role") == "system" and message.get("content", "").strip()
     ]
-    system_prompt = "\n".join(system_messages) if system_messages else DEFAULT_SYSTEM_PROMPT
+    system_prompt = "\n".join(system_messages) if system_messages else default_system_prompt
     parts = [SPECIAL_TOKENS[1], system_prompt, "\n"]
     for message in history:
         role = message.get("role")
@@ -130,6 +137,7 @@ def _fit_prompt_history(
     history: list[dict[str, str]],
     tokenizer: BPETokenizer,
     block_size: int,
+    default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
 ) -> list[int]:
     """Preserve the instruction and newest question under a strict token budget."""
     if block_size < 2:
@@ -147,7 +155,9 @@ def _fit_prompt_history(
     ]
 
     def encode_current() -> list[int]:
-        return tokenizer.encode(make_prompt(system_messages + conversation))
+        return tokenizer.encode(
+            make_prompt(system_messages + conversation, default_system_prompt)
+        )
 
     prompt_ids = encode_current()
     while len(prompt_ids) > block_size and len(conversation) > 2:
@@ -166,7 +176,7 @@ def _fit_prompt_history(
     system_text = (
         system_messages[-1].get("content", "")
         if system_messages
-        else DEFAULT_SYSTEM_PROMPT
+        else default_system_prompt
     )
     user_text = conversation[-1].get("content", "")
     system_tokens = tokenizer.encode(system_text)
@@ -177,7 +187,6 @@ def _fit_prompt_history(
         f"{SPECIAL_TOKENS[1]}\n{SPECIAL_TOKENS[2]}\n{SPECIAL_TOKENS[3]}"
     )
     content_budget = max(1, block_size - len(skeleton))
-    # Keep a minimum system instruction while prioritizing the current request.
     system_budget = min(len(system_tokens), max(8, content_budget // 6))
     user_budget = max(1, content_budget - system_budget)
 
@@ -198,8 +207,6 @@ def _fit_prompt_history(
     )
 
     prompt_ids = encode_current()
-    # Re-encoding the omission marker can change token boundaries. Reduce the
-    # user budget until the complete framed prompt fits without slicing its end.
     while len(prompt_ids) > block_size and user_budget > 1:
         user_budget -= 1
         conversation[-1]["content"] = _truncate_user_tokens(
@@ -223,15 +230,21 @@ def reply(
     device: torch.device,
     history: list[dict[str, str]],
     max_new_tokens: int = 120,
-    temperature: float = 0.8,
+    temperature: float = 0.7,
     top_k: int = 40,
     top_p: float = 0.9,
-    repetition_penalty: float = 1.1,
+    repetition_penalty: float = 1.15,
+    frequency_penalty: float = 0.15,
+    presence_penalty: float = 0.0,
+    no_repeat_ngram_size: int = 3,
+    default_system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    on_token: Callable[[str], None] | None = None,
 ) -> str:
     prompt_ids = _fit_prompt_history(
         history,
         tokenizer,
         model.config.block_size,
+        default_system_prompt=default_system_prompt,
     )
     input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     stop_ids = [
@@ -239,20 +252,61 @@ def reply(
         SPECIAL_TO_ID["<|user|>"],
         SPECIAL_TO_ID["<|system|>"],
     ]
-    output = model.generate(
+    stop_set = set(stop_ids)
+    suppress_ids = [
+        SPECIAL_TO_ID["<|pad|>"],
+        SPECIAL_TO_ID["<|assistant|>"],
+    ]
+
+    token_ids: list[int] = []
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    special_ids = set(SPECIAL_TO_ID.values())
+
+    for next_token in model.generate_stream(
         input_tensor,
         max_new_tokens=max_new_tokens,
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
         repetition_penalty=repetition_penalty,
+        frequency_penalty=frequency_penalty,
+        presence_penalty=presence_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
         stop_token_ids=stop_ids,
-        suppress_token_ids=[
-            SPECIAL_TO_ID["<|pad|>"],
-            SPECIAL_TO_ID["<|assistant|>"],
-        ],
-    )
-    return tokenizer.decode(output[0].tolist()).strip()
+        suppress_token_ids=suppress_ids,
+    ):
+        token_id = int(next_token.item())
+        if token_id in stop_set:
+            break
+        token_ids.append(token_id)
+        if on_token is not None and token_id not in special_ids:
+            if 0 <= token_id < len(tokenizer._token_bytes):
+                chunk = utf8_decoder.decode(tokenizer._token_bytes[token_id], final=False)
+                if chunk:
+                    on_token(chunk)
+
+    if on_token is not None:
+        tail = utf8_decoder.decode(b"", final=True)
+        if tail:
+            on_token(tail)
+
+    return tokenizer.decode(token_ids).strip()
+
+
+def _save_transcript(path_str: str, history: list[dict[str, str]]) -> Path:
+    destination = Path(path_str).expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.suffix.lower() == ".md":
+        lines = ["# Atlas conversation transcript", ""]
+        for message in history:
+            role = message.get("role", "unknown").title()
+            lines.extend([f"**{role}:** {message.get('content', '').strip()}", ""])
+        destination.write_text("\n".join(lines), encoding="utf-8")
+    else:
+        with destination.open("w", encoding="utf-8") as handle:
+            for message in history:
+                handle.write(json.dumps(message, ensure_ascii=False) + "\n")
+    return destination
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -260,10 +314,45 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint", default="checkpoints/atlas")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
     parser.add_argument("--max-new-tokens", type=int, default=120)
-    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-k", type=int, default=40)
     parser.add_argument("--top-p", type=float, default=0.9)
-    parser.add_argument("--repetition-penalty", type=float, default=1.1)
+    parser.add_argument("--repetition-penalty", type=float, default=1.15)
+    parser.add_argument("--frequency-penalty", type=float, default=0.15)
+    parser.add_argument("--presence-penalty", type=float, default=0.0)
+    parser.add_argument(
+        "--no-repeat-ngram",
+        type=int,
+        default=3,
+        help="block repeating n-grams of this length (0 disables)",
+    )
+    parser.add_argument(
+        "--system-prompt",
+        default=None,
+        help="override the system instruction sent to the model",
+    )
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="stream tokens as they are generated by the neural model",
+    )
+    parser.add_argument(
+        "--speak",
+        action="store_true",
+        help="speak Atlas replies aloud using an offline OS text-to-speech engine",
+    )
+    parser.add_argument(
+        "--voice-rate",
+        type=int,
+        default=0,
+        help="speech rate adjustment from -10 (slower) to +10 (faster)",
+    )
+    parser.add_argument(
+        "--tts-backend",
+        choices=list(SPEECH_BACKENDS),
+        default="auto",
+        help="offline text-to-speech backend to use when --speak is enabled",
+    )
     parser.add_argument("--prompt", help="send one prompt and exit instead of opening chat")
     parser.add_argument(
         "--knowledge-index",
@@ -294,25 +383,70 @@ def main(argv: Sequence[str] | None = None) -> None:
     table_catalog = (
         TableCatalog.from_directory(args.tables_dir) if args.tables_dir else None
     )
+    speech = SpeechEngine(backend=args.tts_backend, rate=args.voice_rate)
+    speak_enabled = bool(args.speak)
+    stream_enabled = bool(args.stream)
+    temperature = float(args.temperature)
+    system_prompt = args.system_prompt or DEFAULT_SYSTEM_PROMPT
+    streamed_this_turn = False
 
-    def generate(history: list[dict[str, str]]) -> str:
+    if speak_enabled and not speech.available:
+        print(
+            "Note: --speak was requested, but no offline TTS backend is available "
+            f"({speech.describe()}).",
+            file=sys.stderr,
+        )
+
+    def ensure_model() -> tuple[AtlasModel, BPETokenizer, torch.device, int]:
         nonlocal model_cache
         if model_cache is None:
             model_cache = load_checkpoint(args.checkpoint, args.device)
             model, _, device, step = model_cache
-            print(f"Loaded neural model on {device} (training step {step}).")
-        model, tokenizer, device, _ = model_cache
-        return reply(
+            print(
+                f"Loaded {model.config.architecture} model on {device} "
+                f"({model.count_parameters():,} params, step {step:,})."
+            )
+        return model_cache
+
+    def generate(history: list[dict[str, str]]) -> str:
+        nonlocal streamed_this_turn
+        model, tokenizer, device, _ = ensure_model()
+        token_cb: Callable[[str], None] | None = None
+        if stream_enabled and not args.prompt:
+            streamed_this_turn = True
+            print("Atlas: ", end="", flush=True)
+
+            def _emit(chunk: str) -> None:
+                print(chunk, end="", flush=True)
+
+            token_cb = _emit
+        elif stream_enabled and args.prompt:
+            streamed_this_turn = True
+
+            def _emit_single(chunk: str) -> None:
+                print(chunk, end="", flush=True)
+
+            token_cb = _emit_single
+
+        text = reply(
             model,
             tokenizer,
             device,
             history,
             args.max_new_tokens,
-            args.temperature,
+            temperature,
             args.top_k,
             args.top_p,
             args.repetition_penalty,
+            args.frequency_penalty,
+            args.presence_penalty,
+            args.no_repeat_ngram,
+            default_system_prompt=system_prompt,
+            on_token=token_cb,
         )
+        if token_cb is not None:
+            print()
+        return text
 
     coding_workspace = CodeWorkspace(args.workspace) if args.workspace else None
     agent = AtlasAgent(
@@ -333,6 +467,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
 
     def handle_prompt(text: str):
+        nonlocal streamed_this_turn
+        streamed_this_turn = False
         history.append({"role": "user", "content": text})
         try:
             result = agent.respond(text, history)
@@ -347,7 +483,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         display_result(result)
         if result.tool_name:
             print(f"[tool: {result.tool_name}]")
-        print(result.answer)
+        if not streamed_this_turn:
+            print(result.answer)
+        elif result.tool_name and result.answer.strip():
+            # Only print tool wrapper details that were not already streamed.
+            lines = result.answer.splitlines()
+            if len(lines) > 1 and any(
+                marker in result.answer
+                for marker in ("Sources:", "Saved generated code", "No file was written")
+            ):
+                print(result.answer)
+        if speak_enabled:
+            speech.speak(result.answer)
         return
 
     if knowledge_base is not None:
@@ -356,9 +503,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"Loaded local CSV catalogue ({len(table_catalog.tables):,} table(s)).")
     if coding_workspace is not None:
         print(f"Code workspace enabled at {coding_workspace.root}.")
+    if speak_enabled and speech.available:
+        print(f"Voice output enabled via {speech.describe()}.")
     print(
         "Atlas agent ready. Calculator is enabled; the neural model loads only "
-        "when a question needs it. Type /reset to clear context or /exit to quit.\n"
+        "when a question needs it. Type /help for commands or /exit to quit.\n"
     )
     while True:
         try:
@@ -368,18 +517,100 @@ def main(argv: Sequence[str] | None = None) -> None:
             break
         if not text:
             continue
-        if text.lower() in {"/exit", "/quit"}:
+        lower = text.lower()
+        if lower in {"/exit", "/quit"}:
             print("Goodbye.")
             break
-        if text.lower() == "/reset":
+        if lower == "/help":
+            print(
+                "Commands:\n"
+                "  /speak on|off   Toggle offline voice output\n"
+                "  /stream on|off  Toggle token-by-token streaming\n"
+                "  /temp <value>   Set sampling temperature (0 for greedy)\n"
+                "  /info           Show model and runtime settings\n"
+                "  /save <file>    Save transcript (.md or .jsonl)\n"
+                "  /reset          Clear conversation history\n"
+                "  /exit           Quit Atlas\n"
+            )
+            continue
+        if lower == "/reset":
             history.clear()
             print("Conversation cleared.\n")
+            continue
+        if lower.startswith("/speak"):
+            parts = text.split()
+            if len(parts) == 2 and parts[1].lower() in {"on", "off"}:
+                speak_enabled = parts[1].lower() == "on"
+            else:
+                speak_enabled = not speak_enabled
+            status = "on" if speak_enabled else "off"
+            print(f"Voice output is now {status} ({speech.describe()}).\n")
+            continue
+        if lower.startswith("/stream"):
+            parts = text.split()
+            if len(parts) == 2 and parts[1].lower() in {"on", "off"}:
+                stream_enabled = parts[1].lower() == "on"
+            else:
+                stream_enabled = not stream_enabled
+            print(f"Streaming is now {'on' if stream_enabled else 'off'}.\n")
+            continue
+        if lower.startswith("/temp"):
+            parts = text.split()
+            if len(parts) != 2:
+                print(f"Current temperature: {temperature:g}\n")
+                continue
+            try:
+                new_temp = float(parts[1])
+                if new_temp < 0:
+                    raise ValueError
+            except ValueError:
+                print("Usage: /temp <non-negative number>\n")
+                continue
+            temperature = new_temp
+            print(f"Temperature set to {temperature:g}.\n")
+            continue
+        if lower == "/info":
+            if model_cache is None:
+                print("Neural model: not loaded yet")
+            else:
+                model, tokenizer, device, step = model_cache
+                print(
+                    f"Model: {model.config.architecture} | "
+                    f"{model.count_parameters():,} params | "
+                    f"L{model.config.n_layer}/H{model.config.n_head}/D{model.config.n_embd} | "
+                    f"block={model.config.block_size} | vocab={tokenizer.vocab_size} | "
+                    f"step={step:,} | device={device}"
+                )
+            print(
+                f"Decoding: temp={temperature:g}, top_k={args.top_k}, top_p={args.top_p}, "
+                f"rep={args.repetition_penalty}, freq={args.frequency_penalty}, "
+                f"no_repeat_ngram={args.no_repeat_ngram}"
+            )
+            print(
+                f"Streaming: {'on' if stream_enabled else 'off'} | "
+                f"Speech: {'on' if speak_enabled else 'off'} ({speech.describe()})\n"
+            )
+            continue
+        if lower.startswith("/save"):
+            parts = text.split(maxsplit=1)
+            if len(parts) != 2:
+                print("Usage: /save <path.md|path.jsonl>\n")
+                continue
+            saved_path = _save_transcript(parts[1], history)
+            print(f"Saved conversation to {saved_path}.\n")
             continue
 
         result = handle_prompt(text)
         display_result(result)
-        label = f" [tool: {result.tool_name}]" if result.tool_name else ""
-        print(f"Atlas{label}: {result.answer}\n")
+        if not streamed_this_turn:
+            label = f" [tool: {result.tool_name}]" if result.tool_name else ""
+            print(f"Atlas{label}: {result.answer}\n")
+        else:
+            if result.tool_name:
+                print(f"[tool: {result.tool_name}]")
+            print()
+        if speak_enabled:
+            speech.speak(result.answer)
 
 
 if __name__ == "__main__":

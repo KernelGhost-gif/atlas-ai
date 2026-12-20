@@ -25,6 +25,22 @@ on:
         default: "6"
         type: choice
         options: ["2", "3", "4", "6"]
+      architecture:
+        description: Transformer architecture
+        required: true
+        default: "atlas_v2"
+        type: choice
+        options: ["atlas_v2", "atlas_v1"]
+      vocab_size:
+        description: Target tokenizer vocabulary size
+        required: true
+        default: "2048"
+        type: string
+      block_size:
+        description: Context window size in tokens
+        required: true
+        default: "256"
+        type: string
 permissions:
   contents: write
 
@@ -57,12 +73,12 @@ jobs:
           pip install -e . --no-deps
           pip install "datasets==3.6.0" "huggingface_hub<1.0"
 
-      - name: Stream conversation data
+      - name: Stream and filter conversation data
         env:
           ATLAS_EXAMPLE_LIMIT: ${{ inputs.examples || '10000' }}
         run: |
           set +e
-          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit "$ATLAS_EXAMPLE_LIMIT"
+          python -m atlas_ai.prepare_data --dataset HuggingFaceH4/ultrachat_200k --output data/ultrachat.jsonl --limit "$ATLAS_EXAMPLE_LIMIT" --filter-quality
           prep_status=$?
           set -e
           if [ "$prep_status" -ne 0 ]; then
@@ -105,6 +121,9 @@ jobs:
           ATLAS_WIDTH: ${{ inputs.width || '192' }}
           ATLAS_LAYERS: ${{ inputs.layers || '6' }}
           ATLAS_STEPS: ${{ inputs.steps || '75000' }}
+          ATLAS_ARCH: ${{ inputs.architecture || 'atlas_v2' }}
+          ATLAS_VOCAB: ${{ inputs.vocab_size || '2048' }}
+          ATLAS_BLOCK: ${{ inputs.block_size || '256' }}
         run: |
           mkdir -p artifacts/seed
           if gh release download atlas-bootstrap --pattern atlas-best.pt --dir artifacts/seed; then
@@ -153,15 +172,27 @@ jobs:
           if not isinstance(config, dict):
               train_from_scratch("the checkpoint has no valid model configuration")
           expected = {
-              "block_size": 192,
+              "block_size": int(os.environ["ATLAS_BLOCK"]),
               "n_embd": int(os.environ["ATLAS_WIDTH"]),
               "n_layer": int(os.environ["ATLAS_LAYERS"]),
               "n_head": 4,
+              "vocab_size": int(os.environ["ATLAS_VOCAB"]),
+              "architecture": os.environ["ATLAS_ARCH"],
           }
           mismatches = {
-              key: (config.get(key), value)
+              key: (
+                  config.get("architecture", "atlas_v1")
+                  if key == "architecture"
+                  else config.get(key),
+                  value,
+              )
               for key, value in expected.items()
-              if config.get(key) != value
+              if (
+                  config.get("architecture", "atlas_v1")
+                  if key == "architecture"
+                  else config.get(key)
+              )
+              != value
           }
           if mismatches:
               train_from_scratch(f"requested architecture differs: {mismatches}")
@@ -194,15 +225,19 @@ jobs:
           ATLAS_RESUME: ${{ steps.verify-seed.outputs.resume }}
         run: |
           args=(
+            --architecture "${{ inputs.architecture || 'atlas_v2' }}"
             --data data/ultrachat.jsonl
             --output artifacts/atlas
             --steps "${{ inputs.steps || '75000' }}"
-            --vocab-size 1024
-            --block-size 192
+            --vocab-size "${{ inputs.vocab_size || '2048' }}"
+            --block-size "${{ inputs.block_size || '256' }}"
             --n-embd "${{ inputs.width || '192' }}"
             --n-layer "${{ inputs.layers || '6' }}"
             --n-head 4
             --batch-size 8
+            --learning-rate 6e-4
+            --min-lr-ratio 0.1
+            --sampling-mode balanced
             --tokenizer-max-chars 1000000
             --eval-every 1000
             --eval-steps 10

@@ -151,7 +151,7 @@ class CodeWorkspace:
             or re.match(r"^[A-Za-z]:", normalized)
             or not relative.name
             or ".." in relative.parts
-            or "\\x00" in normalized
+            or "\x00" in normalized
         ):
             raise ValueError("The output path must be a safe relative path.")
         if relative.suffix.casefold() not in _ALLOWED_SUFFIXES:

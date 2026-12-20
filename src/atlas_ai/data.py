@@ -9,8 +9,7 @@ from typing import Any
 from atlas_ai.tokenizer import SPECIAL_TOKENS
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Atlas, a helpful conversational AI. Answer naturally and clearly. "
-    "Use earlier messages as context and be honest when you are uncertain."
+    "You are Atlas, a helpful conversational AI. Answer clearly and concisely."
 )
 
 
@@ -42,22 +41,25 @@ def serialize_conversation(
     return "".join(parts)
 
 
-def _assistant_example(text: str) -> str:
+def _assistant_example(text: str, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
     """Represent unlabelled corpus text as an assistant training target."""
     content = text.strip()
     if not content:
         return ""
-    return serialize_conversation([{"role": "assistant", "content": content}])
+    return serialize_conversation(
+        [{"role": "assistant", "content": content}],
+        system_prompt=system_prompt,
+    )
 
 
-def _row_to_text(row: Any) -> str:
+def _row_to_text(row: Any, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
     if isinstance(row, str):
-        return _assistant_example(row)
+        return _assistant_example(row, system_prompt=system_prompt)
     if not isinstance(row, dict):
         return ""
     messages = row.get("messages")
     if isinstance(messages, list):
-        return serialize_conversation(messages)
+        return serialize_conversation(messages, system_prompt=system_prompt)
     conversations = row.get("conversations")
     if isinstance(conversations, list):
         normalized = []
@@ -67,19 +69,24 @@ def _row_to_text(row: Any) -> str:
             role = message.get("role", message.get("from", ""))
             content = message.get("content", message.get("value", ""))
             normalized.append({"role": role, "content": content})
-        return serialize_conversation(normalized)
+        return serialize_conversation(normalized, system_prompt=system_prompt)
     if isinstance(row.get("text"), str):
-        return _assistant_example(row["text"])
+        return _assistant_example(row["text"], system_prompt=system_prompt)
     prompt = row.get("prompt")
     answer = row.get("completion", row.get("response"))
     if isinstance(prompt, str) and isinstance(answer, str):
         return serialize_conversation(
-            [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
+            [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}],
+            system_prompt=system_prompt,
         )
     return ""
 
 
-def load_training_texts(path: str | Path, limit: int | None = None) -> list[str]:
+def load_training_texts(
+    path: str | Path,
+    limit: int | None = None,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+) -> list[str]:
     source = Path(path)
     if not source.exists():
         raise FileNotFoundError(f"Training data not found: {source}")
@@ -88,12 +95,16 @@ def load_training_texts(path: str | Path, limit: int | None = None) -> list[str]
         texts = [
             example
             for line in source.read_text(encoding="utf-8").splitlines()
-            if (example := _assistant_example(line))
+            if (example := _assistant_example(line, system_prompt=system_prompt))
         ]
     elif source.suffix.lower() == ".json":
         payload = json.loads(source.read_text(encoding="utf-8"))
         rows = payload if isinstance(payload, list) else [payload]
-        texts = [text for text in (_row_to_text(row) for row in rows) if text]
+        texts = [
+            text
+            for text in (_row_to_text(row, system_prompt=system_prompt) for row in rows)
+            if text
+        ]
     else:
         texts = []
         with source.open("r", encoding="utf-8") as handle:
@@ -104,7 +115,7 @@ def load_training_texts(path: str | Path, limit: int | None = None) -> list[str]
                     row = json.loads(line)
                 except json.JSONDecodeError as exc:
                     raise ValueError(f"Invalid JSONL row in {source}: {exc}") from exc
-                text = _row_to_text(row)
+                text = _row_to_text(row, system_prompt=system_prompt)
                 if text:
                     texts.append(text)
                     if limit and len(texts) >= limit:

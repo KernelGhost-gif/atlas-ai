@@ -46,3 +46,26 @@ def test_bpe_sampling_includes_late_documents() -> None:
     )
 
     assert len(tokenizer.encode("zebra")) < len(b"zebra")
+
+
+def test_v2_pretokenizer_compresses_spaces_and_round_trips_edge_cases() -> None:
+    samples = [
+        "I'm testing don't won't it's Atlas!",
+        "12345 foo_bar  baz\n\tqux",
+        "नमस्ते दुनिया 🙂 café — 東京",
+    ]
+    v2 = BPETokenizer(pretokenizer="v2").fit(samples, vocab_size=360, min_frequency=1)
+    for sample in samples:
+        assert v2.decode(v2.encode(sample)) == sample
+
+    prose = "the quick brown fox jumps over the lazy dog and runs away " * 5
+    v1_fit = BPETokenizer(pretokenizer="v1").fit([prose], vocab_size=300, min_frequency=2)
+    v2_fit = BPETokenizer(pretokenizer="v2").fit([prose], vocab_size=300, min_frequency=2)
+    assert len(v2_fit.encode(prose)) < len(v1_fit.encode(prose))
+
+
+def test_legacy_tokenizer_dict_without_pretokenizer_defaults_to_v1() -> None:
+    legacy = BPETokenizer.from_dict({"version": 1, "merges": []})
+    assert legacy.pretokenizer == "v1"
+    assert legacy.decode(legacy.encode("hello world")) == "hello world"
+
