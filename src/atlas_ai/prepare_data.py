@@ -32,8 +32,15 @@ _RECIPE_PROMPT = re.compile(
     re.I,
 )
 _RECIPE_ANSWER = re.compile(
-    r"\b(ingredients:|tablespoons?|teaspoons?|preheat\s+the\s+oven|cup\s+of\s+water|cups?,?\s+chopped)\b",
+    r"(?:\bingredients\s*(?::|\n|1[.)]|\d+\s)|\btablespoons?\b|\bteaspoons?\b|"
+    r"\bpreheat\s+the\s+oven\b|\bcup\s+of\s+water\b|\bcups?,?\s+chopped\b)",
     re.I,
+)
+_DISAMBIGUATION_MARKERS = (
+    "may refer to:",
+    "can refer to:",
+    "is a list of",
+    "this disambiguation page",
 )
 _POEM_PROMPT = re.compile(r"\b(poem|poetry|haiku|sonnet|rhyme|verse|song|lyrics)\b", re.I)
 
@@ -231,23 +238,103 @@ def curate_conversations(
     return kept, stats
 
 
-def _parse_dataset_spec(spec: str, default_limit: int) -> tuple[str, int]:
-    """Parse ``dataset_id`` or ``dataset_id:count``."""
-    if ":" in spec:
-        name, raw_count = spec.rsplit(":", 1)
+def pretrain_row_to_text(row: dict[str, Any], max_chars: int = 1800) -> str:
+    """Convert Wikipedia or TinyStories rows into clean plain-English documents."""
+    raw_text = row.get("text")
+    if not isinstance(raw_text, str):
+        return ""
+    text = raw_text.strip()
+    if len(text) < 160:
+        return ""
+    lowered_head = text[:260].casefold()
+    if any(marker in lowered_head for marker in _DISAMBIGUATION_MARKERS):
+        return ""
+
+    # Trim at paragraph or sentence boundary so pretraining docs stay self-contained.
+    if max_chars > 0 and len(text) > max_chars:
+        cut = text[:max_chars]
+        para_break = cut.rfind("\n\n")
+        if para_break >= max_chars // 2:
+            cut = cut[:para_break]
+        else:
+            sent_break = max(cut.rfind(". "), cut.rfind(".\n"))
+            if sent_break >= max_chars // 2:
+                cut = cut[: sent_break + 1]
+        text = cut.strip()
+
+    # Drop boilerplate reference sections sometimes left at the end of Wikipedia leads.
+    text = re.split(
+        r"\n+(?:References|See also|External links|Further reading)\s*\n",
+        text,
+        maxsplit=1,
+    )[0].strip()
+    if len(text) < 120:
+        return ""
+
+    title = row.get("title")
+    if isinstance(title, str) and title.strip():
+        clean_title = title.strip()
+        if "(disambiguation)" in clean_title.casefold():
+            return ""
+        return f"{clean_title}\n{text}"
+    return text
+
+
+def curate_pretrain_docs(
+    rows: Iterable[dict[str, Any]],
+    *,
+    limit: int = 0,
+    max_chars: int = 1800,
+) -> tuple[list[dict[str, str]], dict[str, int]]:
+    kept: list[dict[str, str]] = []
+    seen: set[str] = set()
+    stats = {"scanned": 0, "kept": 0, "dropped": 0, "dropped_duplicate": 0}
+    for row in rows:
+        stats["scanned"] += 1
+        text = pretrain_row_to_text(row, max_chars=max_chars)
+        if not text:
+            stats["dropped"] += 1
+            continue
+        fp = re.sub(r"\s+", " ", text[:160].casefold()).strip()
+        if fp in seen:
+            stats["dropped_duplicate"] += 1
+            continue
+        seen.add(fp)
+        kept.append({"text": text})
+        stats["kept"] += 1
+        if limit > 0 and len(kept) >= limit:
+            break
+    return kept, stats
+
+
+def _parse_dataset_spec(spec: str, default_limit: int) -> tuple[str, str | None, int]:
+    """Parse ``dataset_id``, ``dataset_id:count``, or ``dataset_id:config:count``."""
+    parts = [part.strip() for part in spec.split(":")]
+    if len(parts) == 3:
         try:
-            count = int(raw_count)
+            count = int(parts[2])
             if count >= 0:
-                return name.strip(), count
+                return parts[0], parts[1] or None, count
         except ValueError:
             pass
-    return spec.strip(), default_limit
+    if len(parts) == 2:
+        try:
+            count = int(parts[1])
+            if count >= 0:
+                return parts[0], None, count
+        except ValueError:
+            return parts[0], parts[1] or None, default_limit
+    return spec.strip(), None, default_limit
 
 
-def _stream_hf_dataset(dataset_id: str, split: str) -> Iterable[dict[str, Any]]:
+def _stream_hf_dataset(
+    dataset_id: str,
+    split: str,
+    config: str | None = None,
+) -> Iterable[dict[str, Any]]:
     from datasets import load_dataset
 
-    # UltraChat uses ``train_sft``; Dolly/Alpaca use ``train``.
+    # UltraChat uses ``train_sft``; Wikipedia/TinyStories/Dolly/Alpaca use ``train``.
     candidate_splits = [split]
     for fallback in ("train_sft", "train"):
         if fallback not in candidate_splits:
@@ -255,6 +342,8 @@ def _stream_hf_dataset(dataset_id: str, split: str) -> Iterable[dict[str, Any]]:
     last_error: Exception | None = None
     for candidate in candidate_splits:
         try:
+            if config:
+                return load_dataset(dataset_id, config, split=candidate, streaming=True)
             return load_dataset(dataset_id, split=candidate, streaming=True)
         except ValueError as exc:
             last_error = exc
@@ -267,6 +356,7 @@ def prepare(
     limit: int,
     dataset_id: str = DATASET_ID,
     *,
+    mode: str = "sft",
     datasets: Sequence[str] | None = None,
     split: str = "train_sft",
     filter_quality: bool = True,
@@ -279,7 +369,40 @@ def prepare(
 ) -> int:
     destination = Path(output)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    combined: list[dict[str, list[dict[str, str]]]] = []
+    combined: list[dict[str, Any]] = []
+
+    if mode == "pretrain":
+        try:
+            import datasets as _datasets  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError('Install the data extra with: pip install -e ".[data]"') from exc
+
+        specs = list(datasets) if datasets else [dataset_id]
+        for raw_spec in specs:
+            ds_name, ds_config, ds_limit = _parse_dataset_spec(raw_spec, limit)
+            rows_source = _stream_hf_dataset(ds_name, "train", config=ds_config)
+            curated_docs, pre_stats = curate_pretrain_docs(
+                rows_source,
+                limit=ds_limit,
+                max_chars=max_message_chars,
+            )
+            combined.extend(curated_docs)
+            label = f"{ds_name}:{ds_config}" if ds_config else ds_name
+            print(
+                f"[pretrain {label}] kept={pre_stats['kept']:,} scanned={pre_stats['scanned']:,} "
+                f"dropped={pre_stats['dropped']:,} dup={pre_stats['dropped_duplicate']:,}"
+            )
+
+        if not combined:
+            destination.unlink(missing_ok=True)
+            raise RuntimeError("The selected pretraining dataset(s) yielded no documents.")
+
+        random.Random(seed).shuffle(combined)
+        with destination.open("w", encoding="utf-8") as handle:
+            for item in combined:
+                handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+        print(f"Wrote {len(combined):,} shuffled pretraining documents to {destination}.")
+        return len(combined)
 
     if input_jsonl:
         source_path = Path(input_jsonl)
@@ -321,8 +444,8 @@ def prepare(
 
         specs = list(datasets) if datasets else [dataset_id]
         for raw_spec in specs:
-            ds_name, ds_limit = _parse_dataset_spec(raw_spec, limit)
-            rows_source = _stream_hf_dataset(ds_name, split)
+            ds_name, ds_config, ds_limit = _parse_dataset_spec(raw_spec, limit)
+            rows_source = _stream_hf_dataset(ds_name, split, config=ds_config)
             curated, stats = curate_conversations(
                 rows_source,
                 limit=ds_limit,
@@ -357,6 +480,12 @@ def prepare(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Prepare conversation data for Atlas.")
+    parser.add_argument(
+        "--mode",
+        choices=["sft", "pretrain"],
+        default="sft",
+        help="sft writes conversation messages; pretrain writes plain-English text docs",
+    )
     parser.add_argument("--output", default="data/ultrachat.jsonl")
     parser.add_argument("--limit", type=int, default=10000)
     parser.add_argument("--dataset", default=DATASET_ID)
@@ -396,6 +525,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.output,
         args.limit,
         args.dataset,
+        mode=args.mode,
         datasets=args.datasets,
         split=args.split,
         filter_quality=args.filter_quality,

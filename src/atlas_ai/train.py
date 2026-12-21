@@ -16,16 +16,18 @@ from typing import Any
 
 import torch
 
-from atlas_ai.data import DEFAULT_SYSTEM_PROMPT, load_training_texts
+from atlas_ai.data import DEFAULT_SYSTEM_PROMPT, load_pretrain_texts, load_training_texts
 from atlas_ai.model import SUPPORTED_ARCHITECTURES, AtlasModel, ModelConfig
 from atlas_ai.tokenizer import SPECIAL_TO_ID, BPETokenizer
 
 CURRENT_LOSS_MODE = "assistant_context_windows_v3"
+LM_LOSS_MODE = "lm_pretrain_v1"
 CURRENT_VALIDATION_MODE = "fixed_validation_windows_v1"
 SUPPORTED_RESUME_LOSS_MODES = {
     "assistant_only_v1",
     "assistant_context_windows_v2",
     CURRENT_LOSS_MODE,
+    LM_LOSS_MODE,
 }
 
 
@@ -231,6 +233,61 @@ def encode_training_corpus(
     return data_tensor, mask_tensor, starts_tensor
 
 
+def encode_pretrain_corpus(
+    texts: list[str],
+    tokenizer: BPETokenizer,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
+    """Encode plain-text documents into full-token language-modeling windows."""
+    pad_id = SPECIAL_TO_ID["<|pad|>"]
+    token_parts: list[torch.Tensor] = []
+    mask_parts: list[torch.Tensor] = []
+    window_starts: list[int] = []
+    groups: list[tuple[int, int]] = []
+    offset = 0
+
+    for text in texts:
+        token_ids = tokenizer.encode(text)
+        if len(token_ids) < 2:
+            continue
+        real_len = len(token_ids)
+        if real_len <= block_size + 1:
+            padding_count = block_size + 2 - real_len
+            token_ids.extend([pad_id] * padding_count)
+            tokens = torch.tensor(token_ids, dtype=torch.long)
+            mask = torch.cat(
+                (
+                    torch.ones(real_len, dtype=torch.bool),
+                    torch.zeros(padding_count, dtype=torch.bool),
+                )
+            )
+            local_starts = [0]
+        else:
+            tokens = torch.tensor(token_ids, dtype=torch.long)
+            mask = torch.ones(real_len, dtype=torch.bool)
+            max_start = real_len - block_size - 1
+            local_starts = list(range(0, max_start + 1, block_size))
+            if local_starts[-1] != max_start:
+                local_starts.append(max_start)
+
+        token_parts.append(tokens)
+        mask_parts.append(mask)
+        group_begin = len(window_starts)
+        window_starts.extend(offset + start for start in local_starts)
+        groups.append((group_begin, len(window_starts)))
+        offset += len(token_ids)
+
+    if not token_parts:
+        raise ValueError("No tokens were produced by the pretraining corpus.")
+
+    return (
+        torch.cat(token_parts),
+        torch.cat(mask_parts),
+        torch.tensor(window_starts, dtype=torch.long),
+        groups,
+    )
+
+
 def sample_window_starts(
     valid_starts: torch.Tensor,
     batch_size: int,
@@ -317,11 +374,12 @@ def save_checkpoint(
     best_val_loss: float,
     args: argparse.Namespace,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    loss_mode: str = CURRENT_LOSS_MODE,
 ) -> None:
     output.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "format_version": 1,
-        "loss_mode": CURRENT_LOSS_MODE,
+        "loss_mode": loss_mode,
         "validation_mode": CURRENT_VALIDATION_MODE,
         "validation_fingerprint": validation_fingerprint,
         "model_config": model.config.__dict__,
@@ -453,21 +511,35 @@ def train(args: argparse.Namespace) -> Path:
     unlikelihood_alpha = float(getattr(args, "unlikelihood_alpha", 0.0))
     unlikelihood_window = int(getattr(args, "unlikelihood_window", 24))
     max_minutes = float(getattr(args, "max_minutes", 0.0))
+    objective = getattr(args, "objective", "sft")
+    init_from = getattr(args, "init_from", None)
+    tokenizer_extra_data = getattr(args, "tokenizer_extra_data", None)
+    active_loss_mode = LM_LOSS_MODE if objective == "lm" else CURRENT_LOSS_MODE
     requested_arch = getattr(args, "architecture", "atlas_v2")
 
-    texts = load_training_texts(
-        args.data,
-        limit=args.max_examples or None,
-        system_prompt=system_prompt,
-    )
+    if args.resume_from and init_from:
+        raise ValueError("Use either --resume-from or --init-from, not both.")
+
+    if objective == "lm":
+        texts = load_pretrain_texts(args.data, limit=args.max_examples or None)
+        label_name = "documents"
+    else:
+        texts = load_training_texts(
+            args.data,
+            limit=args.max_examples or None,
+            system_prompt=system_prompt,
+        )
+        label_name = "conversations"
     dataset_fingerprint = fingerprint_texts(texts)
     train_texts, val_texts = split_texts(texts, args.val_fraction, args.seed)
     print(
-        f"Loaded {len(texts):,} conversations "
-        f"({len(train_texts):,} train / {len(val_texts):,} validation)."
+        f"Loaded {len(texts):,} {label_name} "
+        f"({len(train_texts):,} train / {len(val_texts):,} validation) "
+        f"[objective={objective}]."
     )
 
     resume_payload: dict[str, Any] | None = None
+    init_payload: dict[str, Any] | None = None
     objective_changed = False
     validation_changed = False
     previous_loss_mode: str | None = None
@@ -488,7 +560,7 @@ def train(args: argparse.Namespace) -> Path:
         previous_loss_mode = resume_payload.get("loss_mode")
         if previous_loss_mode not in SUPPORTED_RESUME_LOSS_MODES:
             raise ValueError("This checkpoint uses an unsupported training objective.")
-        objective_changed = previous_loss_mode != CURRENT_LOSS_MODE
+        objective_changed = previous_loss_mode != active_loss_mode
         previous_validation_mode = resume_payload.get("validation_mode")
         previous_validation_fingerprint = resume_payload.get("validation_fingerprint")
         validation_changed = previous_validation_mode != CURRENT_VALIDATION_MODE
@@ -506,9 +578,43 @@ def train(args: argparse.Namespace) -> Path:
             requested_arch = "atlas_v1"
         else:
             requested_arch = saved_arch
+    elif init_from:
+        init_dir = Path(init_from)
+        checkpoint_path = init_dir / "atlas.pt"
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Init checkpoint not found: {checkpoint_path}")
+        init_payload = torch.load(
+            checkpoint_path,
+            map_location=device,
+            weights_only=False,
+        )
+        if init_payload.get("format_version") != 1:
+            raise ValueError("Unsupported init checkpoint format.")
+        tokenizer_payload = init_payload.get("tokenizer")
+        if not isinstance(tokenizer_payload, dict):
+            raise ValueError("Init checkpoint does not contain a tokenizer.")
+        tokenizer = BPETokenizer.from_dict(tokenizer_payload)
+        saved_arch = init_payload.get("model_config", {}).get("architecture", "atlas_v1")
+        requested_arch = (
+            "atlas_v1"
+            if "architecture" not in init_payload.get("model_config", {})
+            else saved_arch
+        )
+        print(
+            f"Initializing weights and tokenizer from {checkpoint_path} "
+            f"(stage step {int(init_payload.get('step', 0)):,}) for fresh {objective} stage."
+        )
     else:
+        fit_texts = list(train_texts)
+        if tokenizer_extra_data:
+            extra_texts = load_training_texts(
+                tokenizer_extra_data,
+                system_prompt=system_prompt,
+            )
+            fit_texts.extend(extra_texts)
+            print(f"Including {len(extra_texts):,} extra texts when fitting tokenizer.")
         tokenizer = BPETokenizer(pretokenizer="v2").fit(
-            train_texts,
+            fit_texts,
             vocab_size=args.vocab_size,
             min_frequency=args.min_frequency,
             max_chars=args.tokenizer_max_chars,
@@ -518,17 +624,29 @@ def train(args: argparse.Namespace) -> Path:
         f"(pretokenizer={tokenizer.pretokenizer})."
     )
 
-    train_data, train_assistant_mask, train_windows, train_groups = encode_training_corpus(
-        train_texts,
-        tokenizer,
-        args.block_size,
-        return_groups=True,
-    )
-    val_data, val_assistant_mask, val_windows = encode_training_corpus(
-        val_texts,
-        tokenizer,
-        args.block_size,
-    )
+    if objective == "lm":
+        train_data, train_assistant_mask, train_windows, train_groups = encode_pretrain_corpus(
+            train_texts,
+            tokenizer,
+            args.block_size,
+        )
+        val_data, val_assistant_mask, val_windows, _ = encode_pretrain_corpus(
+            val_texts,
+            tokenizer,
+            args.block_size,
+        )
+    else:
+        train_data, train_assistant_mask, train_windows, train_groups = encode_training_corpus(
+            train_texts,
+            tokenizer,
+            args.block_size,
+            return_groups=True,
+        )
+        val_data, val_assistant_mask, val_windows = encode_training_corpus(
+            val_texts,
+            tokenizer,
+            args.block_size,
+        )
     if args.max_tokens:
         train_data = train_data[: args.max_tokens]
         train_assistant_mask = train_assistant_mask[: args.max_tokens]
@@ -633,6 +751,22 @@ def train(args: argparse.Namespace) -> Path:
                 f"Checkpoint is already at step {start_step}; target is {args.steps}."
             )
         print(f"Resuming from step {start_step:,}.")
+    elif init_payload is not None:
+        saved_config = ModelConfig(**init_payload["model_config"])
+        if (
+            saved_config.vocab_size != config.vocab_size
+            or saved_config.block_size != config.block_size
+            or saved_config.n_embd != config.n_embd
+            or saved_config.n_layer != config.n_layer
+            or saved_config.n_head != config.n_head
+            or saved_config.architecture != config.architecture
+        ):
+            raise ValueError(
+                "Model settings do not match the --init-from checkpoint. "
+                f"Saved={saved_config}, requested={config}."
+            )
+        model.load_state_dict(init_payload["model_state"])
+        print("Loaded pretrained weights with fresh optimizer for fine-tuning.")
 
     parameter_count = model.count_parameters()
     non_emb_params = model.count_parameters(non_embedding=True)
@@ -741,6 +875,7 @@ def train(args: argparse.Namespace) -> Path:
             best_val_loss,
             args,
             system_prompt=system_prompt,
+            loss_mode=active_loss_mode,
         )
 
     if (
@@ -755,7 +890,7 @@ def train(args: argparse.Namespace) -> Path:
             "train_loss": best_val_loss,
             "validation_loss": best_val_loss,
             "learning_rate": 0.0,
-            "loss_mode": CURRENT_LOSS_MODE,
+            "loss_mode": active_loss_mode,
             "validation_mode": CURRENT_VALIDATION_MODE,
             "validation_fingerprint": validation_fingerprint,
             "resumed_baseline": True,
@@ -840,7 +975,7 @@ def train(args: argparse.Namespace) -> Path:
                 "learning_rate": learning_rate,
                 "tokens_per_sec": round(tok_per_sec, 1),
                 "architecture": config.architecture,
-                "loss_mode": CURRENT_LOSS_MODE,
+                "loss_mode": active_loss_mode,
                 "validation_mode": CURRENT_VALIDATION_MODE,
                 "validation_fingerprint": validation_fingerprint,
                 "train_assistant_token_fraction": train_supervised / len(train_data),
@@ -866,6 +1001,7 @@ def train(args: argparse.Namespace) -> Path:
                     best_val_loss,
                     args,
                     system_prompt=system_prompt,
+                    loss_mode=active_loss_mode,
                 )
 
         if step % args.save_every == 0 or step == args.steps or hit_deadline:
@@ -880,6 +1016,7 @@ def train(args: argparse.Namespace) -> Path:
                 best_val_loss,
                 args,
                 system_prompt=system_prompt,
+                loss_mode=active_loss_mode,
             )
             print(f"Saved resumable checkpoint at step {step:,}.")
         if hit_deadline:
@@ -903,6 +1040,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume-from",
         default=None,
         help="resume from an Atlas checkpoint folder",
+    )
+    parser.add_argument(
+        "--init-from",
+        default=None,
+        help="initialize weights and tokenizer from a pretrained checkpoint for a fresh stage",
+    )
+    parser.add_argument(
+        "--objective",
+        choices=["sft", "lm"],
+        default="sft",
+        help="sft supervises assistant turns; lm supervises all non-pad pretraining tokens",
+    )
+    parser.add_argument(
+        "--tokenizer-extra-data",
+        default=None,
+        help="optional extra JSONL corpus included when fitting a fresh tokenizer",
     )
     parser.add_argument(
         "--architecture",

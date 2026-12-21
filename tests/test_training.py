@@ -640,3 +640,63 @@ def test_unlikelihood_loss_penalizes_repeats_and_exempts_true_target() -> None:
     assert compute_unlikelihood_loss(logits, input_ids, ignored, window=4).item() == 0.0
 
 
+def test_two_stage_lm_pretrain_then_sft_init_from(tmp_path) -> None:
+    pretrain_path = tmp_path / "pretrain.jsonl"
+    pretrain_docs = [
+        {"text": "Japan is in East Asia. The capital of Japan is Tokyo. " * 2},
+        {"text": "France is in Europe. The capital of France is Paris. " * 2},
+        {"text": "Plants use sunlight for photosynthesis to make glucose. " * 2},
+        {"text": "Atoms contain protons, neutrons, and electrons inside them. " * 2},
+    ]
+    pretrain_path.write_text(
+        "\n".join(json.dumps(doc) for doc in pretrain_docs * 4),
+        encoding="utf-8",
+    )
+    sft_path = tmp_path / "sft.jsonl"
+    _write_tiny_corpus(sft_path)
+
+    stage1_dir = tmp_path / "stage1"
+    stage2_dir = tmp_path / "stage2"
+
+    train(
+        _tiny_args(
+            pretrain_path,
+            stage1_dir,
+            2,
+            [
+                "--objective", "lm",
+                "--architecture", "atlas_v2",
+                "--tokenizer-extra-data", str(sft_path),
+            ],
+        )
+    )
+    stage1_payload = torch.load(
+        stage1_dir / "atlas.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert stage1_payload["loss_mode"] == "lm_pretrain_v1"
+
+    train(
+        _tiny_args(
+            sft_path,
+            stage2_dir,
+            2,
+            [
+                "--objective", "sft",
+                "--architecture", "atlas_v2",
+                "--init-from", str(stage1_dir / "best"),
+            ],
+        )
+    )
+    stage2_payload = torch.load(
+        stage2_dir / "atlas.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert stage2_payload["loss_mode"] == "assistant_context_windows_v3"
+    assert stage2_payload["step"] == 2
+    assert stage2_payload["tokenizer"] == stage1_payload["tokenizer"]
+
+
+

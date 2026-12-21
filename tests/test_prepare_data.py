@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from atlas_ai.prepare_data import (
     curate_conversations,
+    curate_pretrain_docs,
     is_refusal_or_boilerplate,
     is_unsolicited_poem,
     is_unsolicited_recipe,
+    pretrain_row_to_text,
     row_to_messages,
 )
 
@@ -42,7 +44,9 @@ def test_row_to_messages_supports_dolly_and_alpaca_schemas() -> None:
 
 def test_recipe_and_poem_filters_only_drop_unsolicited_content() -> None:
     recipe = "Ingredients:\n- 1 cup of water\n- 2 tablespoons olive oil"
+    recipe_numbered = "Ingredients\n1. Flour\n2. Sugar\n3. Salt"
     assert is_unsolicited_recipe("Give three ways to save water.", recipe)
+    assert is_unsolicited_recipe("Explain photosynthesis.", recipe_numbered)
     assert not is_unsolicited_recipe("Give me a simple soup recipe.", recipe)
 
     poem = (
@@ -110,3 +114,25 @@ def test_curate_conversations_filters_refusals_duplicates_recipes_and_opener_cap
     assert stats["dropped_refusal"] == 1
     assert stats["dropped_recipe"] == 1
     assert stats["dropped_opener_cap"] == 1
+
+
+def test_pretrain_curation_keeps_clean_facts_and_drops_stubs_and_disambiguation() -> None:
+    article = (
+        "Japan is an island country in East Asia. Its capital city is Tokyo, "
+        "which is the largest metropolitan area in the world. People speak Japanese "
+        "and the currency is the yen.\n\nReferences\n1. Some footnote."
+    )
+    rows = [
+        {"title": "Japan", "text": article},
+        {"title": "Japan", "text": article},
+        {"title": "Mercury (disambiguation)", "text": "Mercury may refer to: " + "x " * 120},
+        {"title": "Stub", "text": "Too short."},
+    ]
+    kept, stats = curate_pretrain_docs(rows, limit=10, max_chars=1800)
+    assert len(kept) == 1
+    assert "Tokyo" in kept[0]["text"]
+    assert "References" not in kept[0]["text"]
+    assert stats["dropped_duplicate"] == 1
+    assert stats["dropped"] == 2
+    assert pretrain_row_to_text({"text": "Short."}) == ""
+

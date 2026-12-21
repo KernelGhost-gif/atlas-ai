@@ -126,3 +126,41 @@ def load_training_texts(
     if not texts:
         raise ValueError(f"No usable training examples were found in {source}")
     return texts
+
+
+def load_pretrain_texts(path: str | Path, limit: int | None = None) -> list[str]:
+    """Load plain-English pretraining documents terminated by ``<|eot|>``."""
+    source = Path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"Pretraining data not found: {source}")
+
+    eot = SPECIAL_TOKENS[4]
+    texts: list[str] = []
+    if source.suffix.lower() == ".txt":
+        for line in source.read_text(encoding="utf-8").splitlines():
+            content = line.strip()
+            if content:
+                texts.append(content + eot)
+                if limit and len(texts) >= limit:
+                    break
+    else:
+        with source.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if isinstance(row, str):
+                    content = row.strip()
+                elif isinstance(row, dict) and isinstance(row.get("text"), str):
+                    content = row["text"].strip()
+                else:
+                    content = ""
+                if content:
+                    texts.append(content + eot)
+                    if limit and len(texts) >= limit:
+                        break
+
+    if not texts:
+        raise ValueError(f"No usable pretraining documents were found in {source}")
+    return texts
+
